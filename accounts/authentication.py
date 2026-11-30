@@ -14,7 +14,7 @@ from django.contrib.auth.models import AnonymousUser
 from channels.db import database_sync_to_async
 from channels.middleware import BaseMiddleware
 from analytics.utils import is_bot_user_agent
-from .two_factor import is_enabled_for_user, is_privileged_user
+from .two_factor import is_enabled_for_user, needs_admin_mfa
 
 # Short-lived cache for resolved WS-auth users.
 # A reconnect storm of 10 attempts on the same access_token now costs 1 DB hit
@@ -46,7 +46,7 @@ class JWTAuthenticationFromCookies(JWTAuthentication):
         if not user or not user.is_active:
             raise AuthenticationFailed(_('User is inactive or deleted.'))
 
-        if is_privileged_user(user):
+        if needs_admin_mfa(user):
             if validated_token.get('admin_mfa') is not True or not is_enabled_for_user(user):
                 raise AuthenticationFailed(_('Admin two-factor authentication required.'))
 
@@ -109,7 +109,7 @@ def get_user_from_jwt_cookie(scope):
         validated_token = auth.get_validated_token(access_token)
         user = auth.get_user(validated_token)
         if user and user.is_active:
-            if is_privileged_user(user):
+            if needs_admin_mfa(user):
                 if validated_token.get('admin_mfa') is not True or not is_enabled_for_user(user):
                     cache.set(cache_key, _WS_AUTH_SENTINEL_ANON, timeout=WS_AUTH_CACHE_TTL)
                     return AnonymousUser()
