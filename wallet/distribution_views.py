@@ -10,7 +10,7 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.two_factor import is_enabled_for_user, verify_settings_totp_code
+from accounts.two_factor import admin_2fa_required, is_enabled_for_user, verify_settings_totp_code
 from analytics.utils import log_action
 from api.permissions import IsSuperUser
 from wallet.models import (
@@ -76,6 +76,8 @@ def _serialize_recipient(recipient):
 
 
 def _require_totp(request):
+    if not admin_2fa_required():
+        return None
     code = str(request.data.get("two_factor_code") or "").strip()
     if not code:
         return "Authenticator code is required."

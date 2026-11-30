@@ -39,6 +39,15 @@ def is_privileged_user(user) -> bool:
     return bool(user and user.is_active and (user.is_staff or user.is_superuser))
 
 
+def admin_2fa_required() -> bool:
+    """False only on a local dev machine (never in production, see settings)."""
+    return bool(getattr(settings, "ADMIN_2FA_REQUIRED", True))
+
+
+def needs_admin_mfa(user) -> bool:
+    return admin_2fa_required() and is_privileged_user(user)
+
+
 def _fernet() -> Fernet:
     raw_key = settings.ADMIN_2FA_ENCRYPTION_KEY.encode("utf-8")
     derived_key = hashlib.sha256(b"sharptoolz-admin-2fa\0" + raw_key).digest()

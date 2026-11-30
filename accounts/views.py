@@ -28,6 +28,7 @@ from .two_factor import (
     ensure_pending_secret,
     is_enabled_for_user,
     is_privileged_user,
+    needs_admin_mfa,
     load_challenge,
     profile_for_user,
     provisioning_uri,
@@ -158,7 +159,7 @@ class LoginView(BaseLoginView):
         if not self.user:
             return JsonResponse({'error': 'Authentication failed'}, status=401)
 
-        if is_privileged_user(self.user):
+        if needs_admin_mfa(self.user):
             return _admin_challenge_response(self.user, self.request)
 
         super().get_response()
@@ -352,7 +353,7 @@ class GoogleAuthView(APIView):
         user = User.objects.filter(google_id=google_id).first()
         if not user:
             email_user = User.objects.filter(email=email).first()
-            if email_user and is_privileged_user(email_user):
+            if email_user and needs_admin_mfa(email_user):
                 return Response(
                     {'error': 'Privileged accounts must use their password to sign in.'},
                     status=status.HTTP_403_FORBIDDEN,
@@ -402,7 +403,7 @@ class GoogleAuthView(APIView):
         if update_fields:
             user.save(update_fields=update_fields)
 
-        if is_privileged_user(user):
+        if needs_admin_mfa(user):
             return _admin_challenge_response(user, request)
         return _authenticated_response(user, request, notify=False)
 
@@ -428,7 +429,7 @@ class RefreshTokenView(APIView):
             user = User.objects.filter(pk=refresh.get('user_id'), is_active=True).first()
             if not user:
                 raise ValueError('Unknown user')
-            if is_privileged_user(user):
+            if needs_admin_mfa(user):
                 if refresh.get('admin_mfa') is not True or not is_enabled_for_user(user):
                     raise ValueError('Admin two-factor verification required')
             new_access_token = str(refresh.access_token)

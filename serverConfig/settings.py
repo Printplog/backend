@@ -76,6 +76,10 @@ ADMIN_2FA_ENCRYPTION_KEY = os.getenv("ADMIN_2FA_ENCRYPTION_KEY", SECRET_KEY)
 PAYMENT_ENCRYPTION_KEY = os.getenv("PAYMENT_ENCRYPTION_KEY", SECRET_KEY)
 INTEGRATION_SECRET_ENCRYPTION_KEY = os.getenv("INTEGRATION_SECRET_ENCRYPTION_KEY", SECRET_KEY)
 ADMIN_2FA_ISSUER = os.getenv("ADMIN_2FA_ISSUER", "SharpToolz")
+# Admin authenticator (TOTP) is always required in production. On a local
+# machine it is off by default so admins can sign in with just a password;
+# set ADMIN_2FA_REQUIRED=True locally to test the real flow.
+ADMIN_2FA_REQUIRED = True if IS_PRODUCTION else env_bool("ADMIN_2FA_REQUIRED", False)
 ADMIN_2FA_CHALLENGE_SECONDS = env_int("ADMIN_2FA_CHALLENGE_SECONDS", 600)
 ADMIN_2FA_MAX_ATTEMPTS = env_int("ADMIN_2FA_MAX_ATTEMPTS", 5)
 
@@ -176,6 +180,7 @@ INSTALLED_APPS = [
     "wallet",
     "analytics",
     "banking",
+    "escort",  # EliteCompanions dating site: own members and data, no SharpToolz account links
 ]
 
 MIDDLEWARE = [

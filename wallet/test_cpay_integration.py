@@ -531,7 +531,7 @@ class RevenueDistributionTaskTests(TestCase):
         self.assertEqual(request.call_args.kwargs["json"]["amount"], "3.00")
 
 
-@override_settings(PAYMENT_GATEWAY_PROVIDER="cpay")
+@override_settings(PAYMENT_GATEWAY_PROVIDER="cpay", ADMIN_2FA_REQUIRED=True)
 class RevenueDistributionAdminValidationTests(TestCase):
     def setUp(self):
         self.admin = User.objects.create_superuser(

@@ -14,6 +14,7 @@ from .views import (
     TrackingSupportMessageDetailView, TrackingSupportMessageListView,
     TrackingSupportReplyView, TrackingSupportTypingView,
 )
+from api.views.promo_codes import AdminPromoCodeViewSet
 from django.urls import path
 from django.urls import include
 from django.http import HttpResponse
@@ -42,6 +43,7 @@ router.register(r'settings', SiteSettingsViewSet, basename='settings')
 router.register(r'transform-variables', TransformVariableViewSet, basename='transform-variable')
 router.register(r'ai-chat/sessions', AiChatSessionViewSet, basename='ai-chat-session')
 router.register(r'referrals', ReferralViewSet, basename='referral')
+router.register(r'admin/promo-codes', AdminPromoCodeViewSet, basename='admin-promo-codes')
 
 urlpatterns = [
     path("v1/", include("api.v1_urls")),
