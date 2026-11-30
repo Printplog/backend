@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from django.db import transaction
 from django.contrib.auth import authenticate
 from django.contrib.auth import get_user_model
 from django.utils.translation import gettext_lazy as _
@@ -84,6 +85,7 @@ class RegisterSerializer(serializers.ModelSerializer):
         style={"input_type": "password"}
     )
     referred_by = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    promo_code = serializers.CharField(required=False, allow_blank=True, write_only=True, max_length=40)
     source = serializers.CharField(required=False, allow_blank=True, write_only=True)
     medium = serializers.CharField(required=False, allow_blank=True, write_only=True)
     campaign = serializers.CharField(required=False, allow_blank=True, write_only=True)
@@ -95,7 +97,7 @@ class RegisterSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['username', 'email', 'password', 'referred_by', 'source', 'medium', 'campaign', 'term', 'content', 'source_platform', 'gclid', 'fbclid']
+        fields = ['username', 'email', 'password', 'referred_by', 'promo_code', 'source', 'medium', 'campaign', 'term', 'content', 'source_platform', 'gclid', 'fbclid']
 
     def validate_referred_by(self, value):
         if not value:
@@ -106,7 +108,42 @@ class RegisterSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Invalid referral code — no user found with that username.")
         return value
 
+    def validate_promo_code(self, value):
+        if not value or not value.strip():
+            return ""
+        from wallet.promo_codes import PromoCodeError, check_promo_code
+        try:
+            return check_promo_code(value).code
+        except PromoCodeError as exc:
+            raise serializers.ValidationError(str(exc))
+
+    @staticmethod
+    def _client_ip(request):
+        if not request:
+            return None
+        forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
+        if forwarded:
+            return forwarded.split(',')[0].strip()
+        return request.META.get('REMOTE_ADDR')
+
     def create(self, validated_data):
+        promo_code = validated_data.pop('promo_code', None)
+        with transaction.atomic():
+            user = self._create_user(validated_data)
+            if promo_code:
+                from wallet.promo_codes import PromoCodeError, redeem_promo_code
+                try:
+                    redeem_promo_code(
+                        user=user,
+                        code=promo_code,
+                        ip_address=self._client_ip(self.context.get('request')),
+                    )
+                except PromoCodeError as exc:
+                    # Rolls back the new account so the user can fix the code and try again.
+                    raise serializers.ValidationError({'promo_code': [str(exc)]})
+        return user
+
+    def _create_user(self, validated_data):
         referrer_username = validated_data.pop('referred_by', None)
         source = validated_data.pop('source', None)
         medium = validated_data.pop('medium', None)

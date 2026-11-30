@@ -2,7 +2,7 @@ from unittest.mock import patch
 
 import pyotp
 from django.core.cache import cache
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework import status
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -10,6 +10,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import AdminTwoFactorProfile, User
 
 
+@override_settings(ADMIN_2FA_REQUIRED=True)
 class AdminTwoFactorLoginTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -147,3 +148,33 @@ class AdminTwoFactorLoginTests(TestCase):
         self.assertEqual(response.json()["requires_two_factor"], True)
         self.assertEqual(response.cookies["access_token"].value, "")
         self.assertEqual(response.cookies["refresh_token"].value, "")
+
+
+@override_settings(ADMIN_2FA_REQUIRED=False)
+class AdminTwoFactorDevModeTests(TestCase):
+    """On a local machine (ADMIN_2FA_REQUIRED=False) admins sign in with a password only."""
+
+    def setUp(self):
+        cache.clear()
+        self.password = "A-long-test-password-829!"
+        self.admin = User.objects.create_superuser(
+            username="dev-admin", email="dev-admin@example.com", password=self.password
+        )
+        self.client = APIClient()
+
+    @patch("api.utils.email_service.EmailService.send_login_notification")
+    def test_admin_password_login_gives_a_working_session(self, _notify):
+        response = self.client.post(
+            "/api/accounts/login/",
+            {"username": self.admin.username, "password": self.password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("requires_two_factor", response.json())
+        self.assertTrue(response.cookies["access_token"].value)
+
+        admin_page = self.client.get("/api/admin/promo-codes/")
+        self.assertEqual(admin_page.status_code, status.HTTP_200_OK)
+
+        refreshed = self.client.post("/api/accounts/refresh-token/", format="json")
+        self.assertNotEqual(refreshed.status_code, status.HTTP_401_UNAUTHORIZED)
