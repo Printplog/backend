@@ -1,10 +1,10 @@
 import logging
 import secrets
+import smtplib
 import threading
 import time
 import uuid
 
-import requests
 from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
@@ -14,11 +14,10 @@ from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils.html import strip_tags
 
 from api.models import SiteSettings
-from api.utils.integration_secrets import get_integration_secret
+from api.utils.email_service import send_smtp_email
 
 logger = logging.getLogger(__name__)
 
-RESEND_API_URL = "https://api.resend.com"
 CHALLENGE_TTL_SECONDS = 10 * 60
 GRANT_TTL_SECONDS = 30 * 60
 MAX_CODE_ATTEMPTS = 5
@@ -42,40 +41,25 @@ def _format_timestamp(dt=None) -> str:
     return now.strftime("%b %d, %Y at %I:%M %p %Z").strip()
 
 
-def _send_resend_email(*, from_email: str, recipient: str, subject: str, html: str, text: str, tags=None, idempotency_key=None):
-    api_key = get_integration_secret("resend_api_key")
-    if not api_key:
-        raise BankingEmailError("Resend is not configured.")
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if idempotency_key:
-        headers["Idempotency-Key"] = str(idempotency_key)[:256]
-    payload = {
-        "from": from_email,
-        "to": [recipient],
-        "subject": subject,
-        "html": html,
-        "text": text,
-    }
-    if tags:
-        payload["tags"] = tags
+def _smtp_configured() -> bool:
+    return bool(getattr(settings, "TESTING", False) or getattr(settings, "EMAIL_HOST", ""))
+
+
+def _send_smtp_email(*, from_email: str, recipient: str, subject: str, html: str, text: str, tags=None, idempotency_key=None):
+    del tags, idempotency_key
+    if not _smtp_configured():
+        raise BankingEmailError("SMTP email is not configured.")
     try:
-        response = requests.post(
-            f"{RESEND_API_URL}/emails",
-            headers=headers,
-            json=payload,
-            timeout=15,
+        return send_smtp_email(
+            from_email=from_email,
+            recipient=recipient,
+            subject=subject,
+            html=html,
+            text=text,
         )
-        response.raise_for_status()
-        data = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        logger.exception("Resend request failed for Fernway email to %s", recipient)
-        raise BankingEmailError("Could not deliver email via Resend.") from exc
-    if not data.get("id"):
-        raise BankingEmailError("Resend did not return an email ID.")
-    return data["id"]
+    except (smtplib.SMTPException, OSError, ValueError) as exc:
+        logger.exception("SMTP request failed for Fernway email to %s", recipient)
+        raise BankingEmailError("Could not deliver email via Mailcow SMTP.") from exc
 
 
 def _dispatch_best_effort(fn):
@@ -146,7 +130,7 @@ def request_fernway_email_verification(*, user_id: int, email: str) -> str:
         "It expires in 10 minutes."
     )
     try:
-        _send_resend_email(
+        _send_smtp_email(
             from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
             recipient=normalized,
             subject=f"{code} is your Lindenway verification code",
@@ -263,7 +247,7 @@ def request_owner_email_verification(*, user) -> str:
         or "SharpToolz <notifications@sharptoolz.com>"
     )
     try:
-        _send_resend_email(
+        _send_smtp_email(
             from_email=from_email,
             recipient=email,
             subject=f"{code} is your SharpToolz verification code",
@@ -331,7 +315,7 @@ def _send_owner_email(
 ):
     owner = getattr(profile, "user", None)
     owner_email = (getattr(owner, "email", "") or "").strip()
-    if not owner_email or not get_integration_secret("resend_api_key"):
+    if not owner_email or not _smtp_configured():
         return
 
     frontend_url = (getattr(settings, "FRONTEND_URL", "") or "https://sharptoolz.com").rstrip("/")
@@ -360,7 +344,7 @@ def _send_owner_email(
     text = "\n".join(line for line in text_lines if line is not None)
 
     from_email = getattr(settings, "SHARPTOOLZ_NOTIFICATIONS_FROM_EMAIL", "") or settings.DEFAULT_FROM_EMAIL or "SharpToolz <notifications@sharptoolz.com>"
-    _send_resend_email(
+    _send_smtp_email(
         from_email=from_email,
         recipient=owner_email,
         subject=subject,
@@ -388,7 +372,7 @@ def _send_fernway_customer_email(
     recipient = (getattr(profile, "email", "") or "").strip()
     if not getattr(profile, "email_verified", False) or not recipient:
         return
-    if not get_integration_secret("resend_api_key"):
+    if not _smtp_configured():
         return
 
     context = {
@@ -406,7 +390,7 @@ def _send_fernway_customer_email(
         text_lines += ["", footer_note]
     text = strip_tags("\n".join(text_lines))
 
-    _send_resend_email(
+    _send_smtp_email(
         from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
         recipient=recipient,
         subject=subject,
@@ -706,7 +690,7 @@ def send_fernway_credentials_email(profile) -> str:
         text_lines.append(f"Account Number: {primary_account.account_number}")
     text = "\n".join(text_lines)
 
-    email_id = _send_resend_email(
+    email_id = _send_smtp_email(
         from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
         recipient=recipient,
         subject="Your Lindenway Online Banking Sign-In Details",

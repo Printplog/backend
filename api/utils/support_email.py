@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 import re
+import smtplib
 import time
 import uuid
 from email.utils import parseaddr
@@ -12,6 +13,7 @@ from django.conf import settings
 from django.utils.html import escape, strip_tags
 
 from api.models import TrackingSupportMessage, TrackingSupportReply
+from api.utils.email_service import send_smtp_email
 from api.utils.integration_secrets import get_integration_secret
 from api.utils.support_realtime import publish_support_update
 
@@ -95,7 +97,24 @@ def _resend_request(method, path, *, json=None, idempotency_key=None):
         raise SupportEmailError("The support email could not be delivered.") from exc
 
 
+def _send_via_smtp(*, from_email, recipient, subject, text, html, reply_to=None):
+    try:
+        message_id = send_smtp_email(
+            from_email=from_email,
+            recipient=recipient,
+            subject=subject,
+            html=html,
+            text=text,
+            reply_to=reply_to,
+        )
+        return message_id[:100]
+    except (smtplib.SMTPException, OSError, ValueError) as exc:
+        logger.exception("SMTP send failed for support email to %s", recipient)
+        raise SupportEmailError("The support email could not be delivered.") from exc
+
+
 def send_support_verification_code(*, source, recipient, tracking_id, code, challenge_id):
+    del challenge_id
     brand = _brand_for_source(source)
     safe_code = escape(code)
     safe_tracking_id = escape(tracking_id)
@@ -111,49 +130,28 @@ def send_support_verification_code(*, source, recipient, tracking_id, code, chal
         f'Tracking ID: {safe_tracking_id}</p>'
         '</div></div>'
     )
-    payload = {
-        "from": brand["from"],
-        "to": [recipient],
-        "subject": f"{code} is your {brand['name']} support code",
-        "text": (
+    return _send_via_smtp(
+        from_email=brand["from"],
+        recipient=recipient,
+        subject=f"{code} is your {brand['name']} support code",
+        text=(
             f"Your {brand['name']} support verification code is {code}. "
             f"It expires in 10 minutes. Tracking ID: {tracking_id}."
         ),
-        "html": html,
-        "tags": [
-            {"name": "support_source", "value": source},
-            {"name": "purpose", "value": "email_verification"},
-        ],
-    }
-    result = _resend_request(
-        "POST",
-        "/emails",
-        json=payload,
-        idempotency_key=f"support-verify-{challenge_id}",
+        html=html,
     )
-    if not result.get("id"):
-        raise SupportEmailError("Resend did not return an email ID.")
-    return result["id"]
 
 
 def _send(ticket, *, recipient, title, body, idempotency_key):
-    payload = {
-        "from": _brand(ticket)["from"],
-        "to": [recipient],
-        "reply_to": reply_address(ticket),
-        "subject": f"Re: {ticket.subject} [Ticket {str(ticket.id)[:8]}]",
-        "text": body,
-        "html": _email_html(title, body, ticket),
-        "tags": [
-            {"name": "support_source", "value": ticket.source},
-            {"name": "ticket", "value": ticket.id.hex},
-        ],
-    }
-    result = _resend_request("POST", "/emails", json=payload, idempotency_key=idempotency_key)
-    email_id = result.get("id")
-    if not email_id:
-        raise SupportEmailError("Resend did not return an email ID.")
-    return email_id
+    del idempotency_key
+    return _send_via_smtp(
+        from_email=_brand(ticket)["from"],
+        recipient=recipient,
+        reply_to=[reply_address(ticket)],
+        subject=f"Re: {ticket.subject} [Ticket {str(ticket.id)[:8]}]",
+        text=body,
+        html=_email_html(title, body, ticket),
+    )
 
 
 def notify_owner_of_new_ticket(ticket):

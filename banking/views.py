@@ -23,7 +23,6 @@ from api.serializers.support import (
     TrackingSupportReplySerializer,
     serialize_owner_support_profile,
 )
-from api.utils.integration_secrets import get_integration_secret
 from api.utils.support_email import (
     SupportEmailError,
     notify_owner_of_customer_reply,
@@ -591,7 +590,7 @@ def _client_ip(request) -> str:
 
 
 class FernwayOwnerEmailVerificationRequestView(APIView):
-    """Send a 4-digit verification code via Resend to verify the SharpToolz user's own account email."""
+    """Send a 4-digit verification code via Mailcow SMTP to verify the SharpToolz user's own account email."""
     permission_classes = [permissions.IsAuthenticated]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "fernway_email_verification"
@@ -610,7 +609,7 @@ class FernwayOwnerEmailVerificationRequestView(APIView):
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except BankingEmailError:
             return Response(
-                {'error': 'The verification email could not be sent right now. Check Resend configuration and try again.'},
+                {'error': 'The verification email could not be sent right now. Please try again shortly.'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
@@ -649,7 +648,7 @@ class FernwayOwnerEmailVerificationConfirmView(APIView):
 
 
 class FernwayEmailVerificationRequestView(APIView):
-    """Send a 4-digit verification code via Resend to verify a Fernway account email."""
+    """Send a 4-digit verification code via Mailcow SMTP to verify a Fernway account email."""
     permission_classes = [permissions.IsAuthenticated]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "fernway_email_verification"
@@ -675,7 +674,7 @@ class FernwayEmailVerificationRequestView(APIView):
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except BankingEmailError:
             return Response(
-                {'error': 'The verification email could not be sent right now. Check Resend configuration and try again.'},
+                {'error': 'The verification email could not be sent right now. Please try again shortly.'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
@@ -1460,11 +1459,10 @@ class FernwayClientSupportListCreateView(APIView):
             customer_access_token_hash=customer_token_hash,
             status=TrackingSupportMessage.Status.NEW,
         )
-        if get_integration_secret("resend_api_key"):
-            try:
-                notify_owner_of_new_ticket(ticket)
-            except SupportEmailError:
-                logger.exception("Could not email owner for Fernway support ticket %s", ticket.id)
+        try:
+            notify_owner_of_new_ticket(ticket)
+        except SupportEmailError:
+            logger.exception("Could not email owner for Fernway support ticket %s", ticket.id)
         publish_support_update(ticket, event="support.created")
 
         payload = _serialize_fernway_support_thread(ticket)
@@ -1516,18 +1514,17 @@ class FernwayClientSupportReplyView(APIView):
             sender_email=profile.email,
             delivery_status=TrackingSupportReply.DeliveryStatus.RECEIVED,
         )
-        if get_integration_secret("resend_api_key"):
-            try:
-                reply.resend_email_id = notify_owner_of_customer_reply(
-                    ticket,
-                    body,
-                    idempotency_key=f"fernway-support-owner-{reply.id.hex}",
-                )
-                reply.delivery_status = TrackingSupportReply.DeliveryStatus.QUEUED
-            except SupportEmailError:
-                reply.delivery_status = TrackingSupportReply.DeliveryStatus.FAILED
-                logger.exception("Could not email owner for Fernway support reply %s", reply.id)
-            reply.save(update_fields=["resend_email_id", "delivery_status"])
+        try:
+            reply.resend_email_id = notify_owner_of_customer_reply(
+                ticket,
+                body,
+                idempotency_key=f"fernway-support-owner-{reply.id.hex}",
+            )
+            reply.delivery_status = TrackingSupportReply.DeliveryStatus.QUEUED
+        except SupportEmailError:
+            reply.delivery_status = TrackingSupportReply.DeliveryStatus.FAILED
+            logger.exception("Could not email owner for Fernway support reply %s", reply.id)
+        reply.save(update_fields=["resend_email_id", "delivery_status"])
 
         ticket.status = TrackingSupportMessage.Status.NEW
         ticket.save(update_fields=["status", "updated_at"])

@@ -38,7 +38,6 @@ from ..utils.support_email import (
     update_delivery_status,
     verify_webhook,
 )
-from ..utils.integration_secrets import get_integration_secret
 from ..utils.support_realtime import (
     authorize_private_channel,
     create_customer_access_token,
@@ -120,7 +119,7 @@ class PublicTrackingSupportView(APIView):
         serializer.is_valid(raise_exception=True)
         customer_token, customer_token_hash = create_customer_access_token()
         support_message = serializer.save(customer_access_token_hash=customer_token_hash)
-        if support_message.message and get_integration_secret("resend_api_key"):
+        if support_message.message:
             try:
                 notify_owner_of_new_ticket(support_message)
             except SupportEmailError:
@@ -432,18 +431,17 @@ class PublicTrackingSupportReplyView(APIView):
             sender_email=ticket.customer_email,
             delivery_status=TrackingSupportReply.DeliveryStatus.RECEIVED,
         )
-        if get_integration_secret("resend_api_key"):
-            try:
-                reply.resend_email_id = notify_owner_of_customer_reply(
-                    ticket,
-                    reply.body,
-                    idempotency_key=f"support-widget-owner-{reply.id.hex}",
-                )
-                reply.delivery_status = TrackingSupportReply.DeliveryStatus.QUEUED
-            except SupportEmailError:
-                reply.delivery_status = TrackingSupportReply.DeliveryStatus.FAILED
-                logger.exception("Could not email owner for customer reply %s", reply.id)
-            reply.save(update_fields=["resend_email_id", "delivery_status"])
+        try:
+            reply.resend_email_id = notify_owner_of_customer_reply(
+                ticket,
+                reply.body,
+                idempotency_key=f"support-widget-owner-{reply.id.hex}",
+            )
+            reply.delivery_status = TrackingSupportReply.DeliveryStatus.QUEUED
+        except SupportEmailError:
+            reply.delivery_status = TrackingSupportReply.DeliveryStatus.FAILED
+            logger.exception("Could not email owner for customer reply %s", reply.id)
+        reply.save(update_fields=["resend_email_id", "delivery_status"])
         ticket.status = TrackingSupportMessage.Status.NEW
         ticket.save(update_fields=["status", "updated_at"])
         publish_support_update(ticket, event="support.customer_message")
