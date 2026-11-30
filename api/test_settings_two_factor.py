@@ -1,6 +1,6 @@
 import pyotp
 from analytics.models import AuditLog
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -11,6 +11,7 @@ from api.models import IntegrationSecret, SiteSettings
 from api.utils.integration_secrets import get_integration_secret
 
 
+@override_settings(ADMIN_2FA_REQUIRED=True)
 class SiteSettingsTwoFactorTests(TestCase):
     def setUp(self):
         self.admin = User.objects.create_superuser(

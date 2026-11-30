@@ -550,3 +550,64 @@ class DepositBonus(models.Model):
 
     def __str__(self):
         return f"Bonus {self.amount_remaining}/{self.amount_granted} ({self.status})"
+
+
+def normalize_promo_code(code) -> str:
+    return (code or "").strip().upper()
+
+
+class PromoCode(models.Model):
+    """A code a new user can enter at signup to receive a bonus credit."""
+
+    code = models.CharField(max_length=40, unique=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("5.00"))
+    is_active = models.BooleanField(default=True)
+    max_uses = models.PositiveIntegerField(null=True, blank=True, help_text="Leave empty for unlimited uses")
+    times_used = models.PositiveIntegerField(default=0)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=255, blank=True)
+    created_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="promo_codes_created"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.code} (${self.amount})"
+
+    def save(self, *args, **kwargs):
+        self.code = normalize_promo_code(self.code)
+        super().save(*args, **kwargs)
+
+    def unavailable_reason(self, now=None):
+        """Why this code can't be used right now, or None if it can."""
+        from django.utils import timezone
+
+        now = now or timezone.now()
+        if not self.is_active:
+            return "This promo code is no longer active."
+        if self.expires_at and self.expires_at <= now:
+            return "This promo code has expired."
+        if self.max_uses is not None and self.times_used >= self.max_uses:
+            return "This promo code has reached its usage limit."
+        return None
+
+
+class PromoCodeRedemption(models.Model):
+    promo_code = models.ForeignKey(PromoCode, on_delete=models.PROTECT, related_name="redemptions")
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="promo_redemption")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    bonus = models.OneToOneField(
+        DepositBonus, on_delete=models.SET_NULL, null=True, blank=True, related_name="promo_redemption"
+    )
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.user} used {self.promo_code.code}"

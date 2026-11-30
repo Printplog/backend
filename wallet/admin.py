@@ -106,3 +106,16 @@ class RevenueDistributionBatchAdmin(admin.ModelAdmin):
     list_display = ('id', 'amount', 'status', 'balance_before', 'created_at', 'completed_at')
     list_filter = ('status', 'created_at')
     inlines = [RevenueDistributionPayoutInline]
+
+
+@admin.register(PromoCode)
+class PromoCodeAdmin(admin.ModelAdmin):
+    list_display = ('code', 'amount', 'is_active', 'times_used', 'max_uses', 'expires_at', 'created_at')
+    list_filter = ('is_active',)
+    search_fields = ('code', 'note')
+
+
+@admin.register(PromoCodeRedemption)
+class PromoCodeRedemptionAdmin(admin.ModelAdmin):
+    list_display = ('promo_code', 'user', 'amount', 'ip_address', 'created_at')
+    search_fields = ('promo_code__code', 'user__username', 'user__email', 'ip_address')
