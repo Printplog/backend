@@ -1,3 +1,4 @@
+from email.utils import make_msgid, parseaddr
 import logging
 from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
@@ -8,6 +9,32 @@ from django.utils import timezone
 from api.models import SiteSettings
 
 logger = logging.getLogger(__name__)
+
+
+def send_smtp_email(
+    *,
+    from_email: str,
+    recipient: str,
+    subject: str,
+    html: str,
+    text: str,
+    reply_to: list[str] | None = None,
+) -> str:
+    """Send an HTML+text email via Django's configured SMTP backend and return its Message-ID."""
+    sender_addr = parseaddr(from_email)[1]
+    domain = sender_addr.split("@", 1)[1] if "@" in sender_addr else None
+    message_id = make_msgid(domain=domain)
+    msg = EmailMultiAlternatives(
+        subject=subject,
+        body=text,
+        from_email=from_email,
+        to=[recipient],
+        reply_to=reply_to or None,
+        headers={"Message-ID": message_id},
+    )
+    msg.attach_alternative(html, "text/html")
+    msg.send(fail_silently=False)
+    return message_id
 
 
 class EmailService:

@@ -39,7 +39,7 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
         if profile_id:
             body['profile_id'] = profile_id
 
-        with patch('banking.notifications._send_resend_email', side_effect=fake_send):
+        with patch('banking.notifications._send_smtp_email', side_effect=fake_send):
             req_res = client.post('/api/fernway/email-verification/request/', body, format='json')
         self.assertEqual(req_res.status_code, 200, req_res.content)
         challenge_id = req_res.json()['challenge_id']
@@ -63,7 +63,7 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
             sent_payloads.append(kwargs)
             return 'resend-owner-verify-id'
 
-        with patch('banking.notifications._send_resend_email', side_effect=fake_send):
+        with patch('banking.notifications._send_smtp_email', side_effect=fake_send):
             req_res = client.post('/api/accounts/email-verification/request/', {}, format='json')
         self.assertEqual(req_res.status_code, 200, req_res.content)
         challenge_id = req_res.json()['challenge_id']
@@ -115,8 +115,8 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
         # and optionally email the login details directly to the client
         creds_sent = []
         with patch(
-            'banking.notifications._send_resend_email',
-            side_effect=lambda **kw: creds_sent.append(kw) or 'resend-creds-1',
+            'banking.notifications._send_smtp_email',
+            side_effect=lambda **kw: creds_sent.append(kw) or 'smtp-creds-1',
         ):
             created = fresh_client.post('/api/fernway/accounts/', {
                 'test': True,
@@ -156,8 +156,8 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
         # Owner can also resend the exact same login details email anytime
         creds_sent.clear()
         with patch(
-            'banking.notifications._send_resend_email',
-            side_effect=lambda **kw: creds_sent.append(kw) or 'resend-creds-2',
+            'banking.notifications._send_smtp_email',
+            side_effect=lambda **kw: creds_sent.append(kw) or 'smtp-creds-2',
         ):
             resend = fresh_client.post(f"/api/fernway/accounts/{created_data['id']}/send-credentials/")
         self.assertEqual(resend.status_code, 200)
@@ -334,7 +334,7 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
         self.assertEqual(decline_res.status_code, 200)
         self.assertEqual(decline_res.json()['accounts'][0]['balance'], 34500000)
 
-    def test_dual_branded_notifications_and_card_sync_via_resend(self):
+    def test_dual_branded_notifications_and_card_sync_via_smtp(self):
         verified_email = 'customer@realinbox.test'
         verify_token = self._verify_email(self.client, verified_email)
         created = self.client.post('/api/fernway/accounts/', {
@@ -361,9 +361,9 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
 
         # Login on unverified Fernway email notifies ONLY the SharpToolz owner, not the unverified email
         unverified_sent = []
-        with (
-            patch('banking.notifications.get_integration_secret', return_value='re_test_key'),
-            patch('banking.notifications._send_resend_email', side_effect=lambda **kw: unverified_sent.append(kw) or 'id'),
+        with patch(
+            'banking.notifications._send_smtp_email',
+            side_effect=lambda **kw: unverified_sent.append(kw) or 'id',
         ):
             unv_login = APIClient().post(
                 '/api/fernway/client/auth/login/',
@@ -389,10 +389,7 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
             sent.append(kwargs)
             return f"email-{len(sent)}"
 
-        with (
-            patch('banking.notifications.get_integration_secret', return_value='re_test_key'),
-            patch('banking.notifications._send_resend_email', side_effect=capture_send),
-        ):
+        with patch('banking.notifications._send_smtp_email', side_effect=capture_send):
             # 1. Fernway login notifies BOTH SharpToolz owner AND verified Fernway account email
             anon = APIClient()
             login_res = anon.post(
