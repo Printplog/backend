@@ -1,5 +1,145 @@
 # SharpToolz backend
 
+SharpToolz backend is the Django REST API behind the SharpToolz document and template platform. It handles accounts, SVG/PDF document templates and rendering, a wallet with BNB Chain (USDT) payments, analytics, support chat and a public render API with API keys. Heavy work (rendering, payments, scheduled jobs) runs in Celery workers.
+
+**Tech stack:** Python, Django 5.2, Django REST Framework, dj-rest-auth + SimpleJWT, Django Channels (WebSockets, served with Daphne/Uvicorn), Celery + django-celery-beat, Redis, PostgreSQL (production) / SQLite (local), Playwright (Chromium) for rendering, drf-spectacular (OpenAPI), django-storages (S3-compatible storage), Sentry.
+
+## Getting started (local development)
+
+### Prerequisites
+
+- Python 3.12 (`.python-version` says 3.12.8; `pyproject.toml` allows `>=3.11,<4.0`; the Docker images use 3.11).
+- [Poetry](https://python-poetry.org/) 2.x, or plain `pip` with `requirements.txt`.
+- Git.
+- Redis, only if you run Celery workers. Outside production, Channels uses an in-memory layer and the database is SQLite, so the API itself starts without Redis or PostgreSQL.
+- PostgreSQL, only for production (`ENV=production` with `DATABASE_URL`).
+- Chromium for Playwright, only for the document render worker (`playwright install chromium`).
+- System libraries for PDF/SVG tools (`pdf2image` needs Poppler, `CairoSVG` needs Cairo). This is inferred from the dependency list; the Dockerfiles install the libraries they need.
+
+### 1. Clone
+
+```bash
+git clone https://github.com/Abmichael01/docsMakerBackend.git
+cd docsMakerBackend
+```
+
+### 2. Create a virtual environment and install dependencies
+
+With Poetry (the project uses `pyproject.toml` and `poetry.lock`):
+
+```bash
+poetry install --no-root
+poetry shell        # or prefix commands below with `poetry run`
+```
+
+Or with pip:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Environment variables
+
+The repo has no example env file. Create a file named `.env` in the repo root; `serverConfig/settings.py` loads it automatically with python-dotenv. Never commit it. Every variable below has a default or is optional, so a minimal local setup works with `ENV=development` only. Names come from `serverConfig/settings.py`.
+
+Core:
+
+| Variable | Purpose |
+| --- | --- |
+| `ENV` | `development` (default) or `production`. Production switches on PostgreSQL, the Redis channel layer and stricter security. |
+| `DEBUG` | Only honoured in production; always on in development. |
+| `SECRET_KEY` | Django secret key. Must be set to a strong value in production. |
+| `JWT_SIGNING_KEY` | Signing key for JWTs (defaults to `SECRET_KEY`). |
+| `API_KEY_PEPPER` | Pepper for hashing public API keys. Required in production. |
+| `ADMIN_2FA_ENCRYPTION_KEY`, `PAYMENT_ENCRYPTION_KEY`, `INTEGRATION_SECRET_ENCRYPTION_KEY` | Encryption keys for admin 2FA, payment data and admin-managed integration secrets (default to `SECRET_KEY`). |
+| `ALLOWED_HOSTS` | Comma-separated hosts (default `localhost,127.0.0.1,testserver`). |
+| `FRONTEND_URL` | URL of the frontend app. |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed by CORS (defaults exist in settings). |
+| `DATABASE_URL` | PostgreSQL URL, used only when `ENV=production`. Otherwise `db.sqlite3` is used. |
+| `REDIS_URL` | Redis URL for cache, Channels and Celery (default `redis://localhost:6379/1`). |
+| `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | Celery broker and result backend (default to `REDIS_URL`). |
+
+Optional services:
+
+| Variable | Purpose |
+| --- | --- |
+| `AWS_STORAGE_BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_S3_ENDPOINT_URL`, `AWS_S3_REGION_NAME`, `AWS_S3_CUSTOM_DOMAIN` | S3-compatible media storage. If the bucket name is empty, local `media/` is used. |
+| `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` | AI provider (defaults to OpenRouter and `openai/gpt-4o`). |
+| `REMOVEBG_API_KEY` | remove.bg background removal. |
+| `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS`, `EMAIL_USE_SSL`, `DEFAULT_FROM_EMAIL` | SMTP email. |
+| `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` | Resend email (see the Resend section below). |
+| `PUSHER_APP_ID`, `PUSHER_KEY`, `PUSHER_SECRET`, `PUSHER_CLUSTER` | Pusher realtime chat. |
+| `GOOGLE_CLIENT_ID` | Google sign-in. |
+| `SENTRY_DSN` | Sentry error reporting. |
+| `PAYMENT_GATEWAY_PROVIDER` | `cpay` (default) or `bsc`. |
+| `BSC_*`, `CPAY_*`, `CRYPTAPI_*`, `ALCHEMY_*` | Payment gateway settings (see the BNB Chain section below). |
+| `THROTTLE_*`, `AXES_*`, `JWT_ACCESS_MIN`, `JWT_REFRESH_DAYS`, `RATELIMIT_ENABLE` | Rate limits, login lockout and token lifetimes. |
+
+### 4. Database migrations
+
+```bash
+python manage.py migrate
+```
+
+### 5. Create an admin user
+
+```bash
+python manage.py createsuperuser
+```
+
+### 6. Run the development server
+
+```bash
+python manage.py runserver
+```
+
+The API is at `http://127.0.0.1:8000/`. OpenAPI docs are at `/api/v1/docs` and the schema at `/api/v1/schema`. WebSocket routes are served by the ASGI app (`serverConfig.asgi:application`).
+
+### 7. Run the tests
+
+```bash
+python manage.py test
+```
+
+Tests live inside each app (`accounts/`, `api/`, `wallet/`, `analytics/`, `banking/`, `serverConfig/tests.py`). The Python SDK has its own tests: `cd sdk/python && python -m unittest discover -s tests -v`.
+
+### 8. Background workers (Celery)
+
+Needed for document rendering, wallet/payment jobs and scheduled tasks. Redis must be running.
+
+```bash
+# worker
+celery -A serverConfig worker --loglevel=info
+# scheduler (run exactly one)
+celery -A serverConfig beat --loglevel=info --scheduler=django_celery_beat.schedulers:DatabaseScheduler
+```
+
+Rendering uses Chromium, so run `playwright install chromium` first. The `rembg` model can be pre-downloaded with `python scripts/download_models.py`.
+
+## Project structure
+
+```text
+accounts/       Users, auth, JWT cookies, admin two-factor
+api/            Templates, documents, SVG parsing/rendering, public API, support chat, Celery tasks
+wallet/         Wallet, deposits, BNB Chain / CPay payment gateways
+analytics/      Presence and daily counters
+banking/        Banking-related models and endpoints
+serverConfig/   Django settings, URLs, ASGI/WSGI, Celery app and schedule, middleware
+templates/      Django HTML templates
+sdk/python/     Python SDK for the public render API
+examples/       Hosted-form demo
+scripts/        One-off maintenance and diagnostic scripts
+tests/          Placeholder folder (tests live inside each app)
+manage.py       Django entry point
+Dockerfile*     Container images (see below)
+```
+
+## Deployment files
+
+The repo contains: `Dockerfile` (web: Gunicorn with a Uvicorn worker on port 8000, runs `migrate` at start), `Dockerfile.worker` (Celery worker with Chromium), `Dockerfile.beat` (Celery beat, run exactly one), `Dockerfile.ws` (Daphne WebSocket service on port 8000), `Dockerfile.pgbouncer`, a `Procfile` and `vercel.json`. The Dockerfiles reference Dokploy. Production notes follow.
+
 ## API platform deployment
 
 Apply migrations before enabling access:
