@@ -180,6 +180,7 @@ INSTALLED_APPS = [
     "wallet",
     "analytics",
     "banking",
+    "escort",  # EliteCompanions dating site: own members and data, no SharpToolz account links
 ]
 
 MIDDLEWARE = [
