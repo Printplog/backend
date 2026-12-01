@@ -486,7 +486,7 @@ def mark_managed_conversation_read(companion: CompanionProfile, conversation_id:
 
 
 def send_managed_credentials_email(companion: CompanionProfile) -> str:
-    portal_url = managed_selectors.get_escort_site_url() or "https://elitecompanions.sharptoolz.com"
+    portal_url = managed_selectors.get_escort_site_url() or "https://escort.sharptoolz.com"
     login_url = f"{portal_url}/?auth=login"
     site_settings = SiteSettings.get_settings()
     from_email = (
