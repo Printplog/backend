@@ -35,6 +35,7 @@ class CompanionProfile(models.Model):
         EVENINGS = "evenings", "Evenings Only"
         WEEKENDS = "weekends", "Weekends Only"
         BY_APPOINTMENT = "by_appointment", "By Appointment"
+        NOT_AVAILABLE = "not_available", "Not Available"
 
     class Tag(models.TextChoices):
         FEATURED = "featured", "Featured"
