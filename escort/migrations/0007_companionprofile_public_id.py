@@ -30,7 +30,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="companionprofile",
             name="public_id",
-            field=models.SlugField(blank=True, db_index=True, max_length=64, null=True),
+            field=models.CharField(blank=True, db_index=False, max_length=64, null=True),
         ),
         migrations.RunPython(backfill_public_ids, migrations.RunPython.noop),
         migrations.AlterField(
