@@ -89,6 +89,7 @@ class ApplicationSerializer(_EditableFieldsMixin):
         model = CompanionProfile
         fields = [
             "id",
+            "public_id",
             "status",
             "display_name",
             "age",
@@ -104,7 +105,7 @@ class ApplicationSerializer(_EditableFieldsMixin):
             "photos",
             "verification",
         ]
-        read_only_fields = ["id", "status", "submitted_at", "rejection_reason", "photos", "verification"]
+        read_only_fields = ["id", "public_id", "status", "submitted_at", "rejection_reason", "photos", "verification"]
 
     def get_verification(self, obj: CompanionProfile) -> dict | None:
         verification = getattr(obj, "verification", None)
@@ -125,6 +126,7 @@ class OwnProfileSerializer(_EditableFieldsMixin):
         model = CompanionProfile
         fields = [
             "id",
+            "public_id",
             "status",
             "is_verified",
             "is_test_profile",
@@ -153,6 +155,7 @@ class OwnProfileSerializer(_EditableFieldsMixin):
         ]
         read_only_fields = [
             "id",
+            "public_id",
             "status",
             "is_verified",
             "is_test_profile",

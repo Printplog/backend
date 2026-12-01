@@ -35,6 +35,7 @@ class CompanionCardSerializer(serializers.ModelSerializer):
         model = CompanionProfile
         fields = [
             "id",
+            "public_id",
             "name",
             "age",
             "location",
