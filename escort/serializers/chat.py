@@ -45,7 +45,7 @@ class ConversationSerializer(serializers.ModelSerializer):
                 "member_id": other.pk,
                 "name": companion.display_name,
                 "avatar": main_photo_url(companion),
-                "verified": companion.is_verified,
+                "verified": bool(companion.is_verified and companion.is_live),
                 "is_companion": True,
                 "online": is_online(other),
                 "last_seen_text": last_seen_text(other),
@@ -116,3 +116,27 @@ class UnreadTotalSerializer(serializers.Serializer):
 
 class MarkReadSerializer(serializers.Serializer):
     updated = serializers.IntegerField()
+
+
+class TypingSerializer(serializers.Serializer):
+    is_typing = serializers.BooleanField(default=True)
+
+
+class TypingResponseSerializer(serializers.Serializer):
+    ok = serializers.BooleanField()
+
+
+class RealtimeConfigSerializer(serializers.Serializer):
+    enabled = serializers.BooleanField()
+    key = serializers.CharField(allow_blank=True)
+    cluster = serializers.CharField(allow_blank=True)
+    member_channel = serializers.CharField()
+
+
+class RealtimeAuthRequestSerializer(serializers.Serializer):
+    socket_id = serializers.CharField()
+    channel_name = serializers.CharField()
+
+
+class RealtimeAuthResponseSerializer(serializers.Serializer):
+    auth = serializers.CharField()

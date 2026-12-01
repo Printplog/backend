@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from escort.models import CompanionProfile, Conversation, Member, Message
+from escort.realtime import publish_escort_message, publish_escort_read
 from escort.selectors.social import is_blocked_between, public_companions
 
 # Things scammers use to move people off the platform or ask for money. Flagged
@@ -53,13 +54,16 @@ def send_message(member: Member, conversation: Conversation, text: str) -> Messa
         conversation=conversation, sender=member, text=text, is_flagged=is_suspicious(text)
     )
     Conversation.objects.filter(pk=conversation.pk).update(last_message_at=message.created_at)
-    # TODO: email the other participant (respecting notify_messages / notify_replies) once mail templates exist.
+    transaction.on_commit(lambda: publish_escort_message(conversation, message))
     return message
 
 
 def mark_read(member: Member, conversation: Conversation) -> int:
-    return (
+    updated = (
         Message.objects.filter(conversation=conversation, read_at__isnull=True)
         .exclude(sender=member)
         .update(read_at=timezone.now())
     )
+    if updated > 0:
+        publish_escort_read(conversation, reader_member_id=member.pk)
+    return updated

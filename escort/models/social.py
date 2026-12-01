@@ -24,7 +24,7 @@ class Review(models.Model):
         VISIBLE = "visible", "Visible"
         HIDDEN = "hidden", "Hidden by moderator"
 
-    author = models.ForeignKey(Member, on_delete=models.CASCADE, related_name="reviews_written")
+    author = models.ForeignKey(Member, null=True, blank=True, on_delete=models.CASCADE, related_name="reviews_written")
     companion = models.ForeignKey(CompanionProfile, on_delete=models.CASCADE, related_name="reviews")
     # Public name shown on the review, e.g. "Daniel K."
     author_name = models.CharField(max_length=40)
@@ -37,7 +37,13 @@ class Review(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
-        constraints = [models.UniqueConstraint(fields=["author", "companion"], name="escort_one_review_per_companion")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["author", "companion"],
+                condition=models.Q(author__isnull=False),
+                name="escort_one_review_per_companion",
+            )
+        ]
 
     def __str__(self) -> str:
         return f"{self.rating}* for {self.companion.display_name} by {self.author_name}"

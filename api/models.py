@@ -798,6 +798,11 @@ class SiteSettings(models.Model):
         default="",
         help_text="Public base URL for the Online Banking (Fernway) web app, e.g. https://fernwaybank.com",
     )
+    escort_site_url = models.URLField(
+        blank=True,
+        default="",
+        help_text="Public base URL for the Escort / Companion web app, e.g. https://elitecompanions.sharptoolz.com",
+    )
     
     # 5. Referral Program Configs
     enable_referrals = models.BooleanField(default=True, help_text="Enable the referral program")

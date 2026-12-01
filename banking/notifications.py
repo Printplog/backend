@@ -1,10 +1,10 @@
 import logging
 import secrets
+import smtplib
 import threading
 import time
 import uuid
 
-import requests
 from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
@@ -14,11 +14,10 @@ from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils.html import strip_tags
 
 from api.models import SiteSettings
-from api.utils.integration_secrets import get_integration_secret
+from api.utils.email_service import send_smtp_email
 
 logger = logging.getLogger(__name__)
 
-RESEND_API_URL = "https://api.resend.com"
 CHALLENGE_TTL_SECONDS = 10 * 60
 GRANT_TTL_SECONDS = 30 * 60
 MAX_CODE_ATTEMPTS = 5
@@ -42,40 +41,25 @@ def _format_timestamp(dt=None) -> str:
     return now.strftime("%b %d, %Y at %I:%M %p %Z").strip()
 
 
-def _send_resend_email(*, from_email: str, recipient: str, subject: str, html: str, text: str, tags=None, idempotency_key=None):
-    api_key = get_integration_secret("resend_api_key")
-    if not api_key:
-        raise BankingEmailError("Resend is not configured.")
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if idempotency_key:
-        headers["Idempotency-Key"] = str(idempotency_key)[:256]
-    payload = {
-        "from": from_email,
-        "to": [recipient],
-        "subject": subject,
-        "html": html,
-        "text": text,
-    }
-    if tags:
-        payload["tags"] = tags
+def _smtp_configured() -> bool:
+    return bool(getattr(settings, "TESTING", False) or getattr(settings, "EMAIL_HOST", ""))
+
+
+def _send_smtp_email(*, from_email: str, recipient: str, subject: str, html: str, text: str, tags=None, idempotency_key=None):
+    del tags, idempotency_key
+    if not _smtp_configured():
+        raise BankingEmailError("SMTP email is not configured.")
     try:
-        response = requests.post(
-            f"{RESEND_API_URL}/emails",
-            headers=headers,
-            json=payload,
-            timeout=15,
+        return send_smtp_email(
+            from_email=from_email,
+            recipient=recipient,
+            subject=subject,
+            html=html,
+            text=text,
         )
-        response.raise_for_status()
-        data = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        logger.exception("Resend request failed for Fernway email to %s", recipient)
-        raise BankingEmailError("Could not deliver email via Resend.") from exc
-    if not data.get("id"):
-        raise BankingEmailError("Resend did not return an email ID.")
-    return data["id"]
+    except (smtplib.SMTPException, OSError, ValueError) as exc:
+        logger.exception("SMTP request failed for Fernway email to %s", recipient)
+        raise BankingEmailError("Could not deliver email via Mailcow SMTP.") from exc
 
 
 def _dispatch_best_effort(fn):
@@ -146,7 +130,7 @@ def request_fernway_email_verification(*, user_id: int, email: str) -> str:
         "It expires in 10 minutes."
     )
     try:
-        _send_resend_email(
+        _send_smtp_email(
             from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
             recipient=normalized,
             subject=f"{code} is your Lindenway verification code",
@@ -263,7 +247,7 @@ def request_owner_email_verification(*, user) -> str:
         or "SharpToolz <notifications@sharptoolz.com>"
     )
     try:
-        _send_resend_email(
+        _send_smtp_email(
             from_email=from_email,
             recipient=email,
             subject=f"{code} is your SharpToolz verification code",
@@ -331,7 +315,7 @@ def _send_owner_email(
 ):
     owner = getattr(profile, "user", None)
     owner_email = (getattr(owner, "email", "") or "").strip()
-    if not owner_email or not get_integration_secret("resend_api_key"):
+    if not owner_email or not _smtp_configured():
         return
 
     frontend_url = (getattr(settings, "FRONTEND_URL", "") or "https://sharptoolz.com").rstrip("/")
@@ -360,7 +344,7 @@ def _send_owner_email(
     text = "\n".join(line for line in text_lines if line is not None)
 
     from_email = getattr(settings, "SHARPTOOLZ_NOTIFICATIONS_FROM_EMAIL", "") or settings.DEFAULT_FROM_EMAIL or "SharpToolz <notifications@sharptoolz.com>"
-    _send_resend_email(
+    _send_smtp_email(
         from_email=from_email,
         recipient=owner_email,
         subject=subject,
@@ -388,7 +372,7 @@ def _send_fernway_customer_email(
     recipient = (getattr(profile, "email", "") or "").strip()
     if not getattr(profile, "email_verified", False) or not recipient:
         return
-    if not get_integration_secret("resend_api_key"):
+    if not _smtp_configured():
         return
 
     context = {
@@ -406,7 +390,7 @@ def _send_fernway_customer_email(
         text_lines += ["", footer_note]
     text = strip_tags("\n".join(text_lines))
 
-    _send_resend_email(
+    _send_smtp_email(
         from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
         recipient=recipient,
         subject=subject,
@@ -706,7 +690,7 @@ def send_fernway_credentials_email(profile) -> str:
         text_lines.append(f"Account Number: {primary_account.account_number}")
     text = "\n".join(text_lines)
 
-    email_id = _send_resend_email(
+    email_id = _send_smtp_email(
         from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
         recipient=recipient,
         subject="Your Lindenway Online Banking Sign-In Details",
@@ -726,39 +710,121 @@ def send_fernway_credentials_email(profile) -> str:
 def notify_transaction_posted(profile, tx):
     amount_str = _format_usd_cents(tx.amount)
     is_credit = tx.direction == "credit"
+    is_pending = tx.status == "pending"
     sign_amount = f"+{amount_str}" if is_credit else f"-{amount_str}"
     when = _format_timestamp(tx.occurred_at)
     details = [
         {"label": "Amount", "value": sign_amount, "highlight": True, "mono": True},
-        {"label": "Type", "value": "Deposit / Credit" if is_credit else "Debit / Expense"},
-        {"label": "Counterparty", "value": tx.counterparty},
-        {"label": "Description", "value": tx.narration or tx.counterparty_detail or "Account activity"},
+        {"label": "Status", "value": "Pending" if is_pending else ("Failed" if tx.status == "failed" else "Completed")},
+        {"label": "Type", "value": "Deposit / Credit" if is_credit else "Debit / Payment"},
+        {"label": "From" if is_credit else "To / Merchant", "value": tx.counterparty},
+    ]
+    if tx.counterparty_detail:
+        details.append({"label": "Source Bank" if is_credit else "Account / Details", "value": tx.counterparty_detail})
+    details += [
+        {"label": "Memo", "value": tx.narration or "Account activity"},
         {"label": "Reference", "value": tx.reference, "mono": True},
         {"label": "Posted", "value": when},
     ]
 
     def _run():
         portal_host = _fernway_portal_host()
-        _send_fernway_customer_email(
-            profile=profile,
-            subject=(
+        if is_pending:
+            subject = (
+                f"Pending Deposit: {sign_amount} from {tx.counterparty}"
+                if is_credit
+                else f"Pending Debit: {sign_amount} to {tx.counterparty}"
+            )
+            badge = "Pending Deposit" if is_credit else "Pending Debit"
+            title = "Incoming deposit is pending" if is_credit else "Transaction is pending"
+            intro = (
+                f"Hi {profile.first_name}, a deposit of {amount_str} from {tx.counterparty} is currently pending and will reflect in your available balance once cleared."
+                if is_credit
+                else f"Hi {profile.first_name}, a debit of {amount_str} ({tx.counterparty}) is currently pending on your Lindenway account."
+            )
+        else:
+            subject = (
                 f"Deposit Received: {sign_amount} from {tx.counterparty}"
                 if is_credit
                 else f"Debit Alert: {sign_amount} at {tx.counterparty}"
-            ),
-            badge="Credit Alert" if is_credit else "Debit Alert",
-            title="Funds credited to your account" if is_credit else "New account debit posted",
-            intro=(
+            )
+            badge = "Credit Alert" if is_credit else "Debit Alert"
+            title = "Funds credited to your account" if is_credit else "New account debit posted"
+            intro = (
                 f"Hi {profile.first_name}, {amount_str} from {tx.counterparty} has been credited to your Lindenway balance."
                 if is_credit
                 else f"Hi {profile.first_name}, a debit of {amount_str} ({tx.counterparty}) was posted to your Lindenway account."
-            ),
+            )
+
+        _send_fernway_customer_email(
+            profile=profile,
+            subject=subject,
+            badge=badge,
+            title=title,
+            intro=intro,
             details=details,
             footer_note=f"Sign in at {portal_host} to review your full statement.",
             event_tag="transaction_posted",
         )
 
     _dispatch_best_effort(_run)
+
+
+def send_transfer_otp_email(profile, otp) -> str:
+    """Email a 6-digit Transfer Authorization OTP directly to the account holder's email."""
+    recipient = (getattr(profile, "email", "") or "").strip()
+    if not recipient or "@" not in recipient:
+        raise BankingEmailError("This banking account does not have a valid sign-in email.")
+    if not _smtp_configured():
+        raise BankingEmailError("SMTP email is not configured.")
+
+    transfer_label = "Wire Transfer" if otp.transfer_type == "wire" else "Local Transfer"
+    details = [
+        {"label": "Transfer OTP Code", "value": otp.code, "mono": True, "highlight": True},
+        {"label": "Transfer Type", "value": transfer_label},
+    ]
+    if otp.recipient_name:
+        details.append({"label": "Recipient", "value": otp.recipient_name})
+    if otp.bank_name:
+        details.append({"label": "Bank", "value": otp.bank_name})
+    if otp.amount and otp.amount > 0:
+        details.append({"label": "Amount", "value": _format_usd_cents(otp.amount), "mono": True})
+    if otp.memo:
+        details.append({"label": "Memo", "value": otp.memo})
+
+    portal_host = _fernway_portal_host()
+    context = {
+        "badge": "Transfer Authorization",
+        "title": f"{otp.code} is your transfer code",
+        "intro": f"Hi {profile.first_name or 'there'}, use the 6-digit one-time code below to authorize your {transfer_label.lower()} on Lindenway.",
+        "details": details,
+        "footer_note": f"Do not share this code unless you requested this transfer on {portal_host}.",
+        "portal_host": portal_host,
+        "current_year": timezone.now().year,
+    }
+    html = render_to_string("emails/banking/fernway_alert.html", context)
+    text_lines = [
+        f"Lindenway — Transfer Authorization OTP: {otp.code}",
+        context["intro"],
+        "",
+    ] + [f"{row['label']}: {row['value']}" for row in details]
+    text = strip_tags("\n".join(text_lines))
+
+    email_id = _send_smtp_email(
+        from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
+        recipient=recipient,
+        subject=f"{otp.code} is your Lindenway transfer OTP",
+        html=html,
+        text=text,
+        tags=[
+            {"name": "product", "value": "fernway"},
+            {"name": "purpose", "value": "transfer_otp"},
+        ],
+        idempotency_key=f"fw-transfer-otp-{otp.id}-{uuid.uuid4().hex[:8]}",
+    )
+    otp.emailed_at = timezone.now()
+    otp.save(update_fields=["emailed_at"])
+    return email_id
 
 
 def notify_account_updated(profile, *, changes: list[str]):

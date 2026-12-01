@@ -142,6 +142,11 @@ class MessageThrottle(EscortThrottle):
     rate = "30/min"
 
 
+class TypingThrottle(EscortThrottle):
+    scope = "typing"
+    rate = "120/min"
+
+
 class ReportThrottle(EscortThrottle):
     scope = "reports"
     rate = "10/hour" if conf.IS_PRODUCTION else "120/min"
