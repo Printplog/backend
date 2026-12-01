@@ -1,9 +1,11 @@
 import math
+import secrets
 
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
+from django.utils.text import slugify
 
 from escort.storage import private_storage
 
@@ -13,6 +15,11 @@ RATE_MIN = 50
 RATE_MAX = 5000
 MIN_PHOTOS = 3
 MAX_PHOTOS = 6
+
+
+def generate_public_id(display_name: str = "") -> str:
+    base = slugify(display_name)[:28].strip("-") or "companion"
+    return f"{base}-{secrets.token_hex(3)}"
 
 
 class CompanionProfile(models.Model):
@@ -63,6 +70,7 @@ class CompanionProfile(models.Model):
     subscription_started_at = models.DateTimeField(null=True, blank=True)
     subscription_expires_at = models.DateTimeField(null=True, blank=True)
     credentials_email_sent_at = models.DateTimeField(null=True, blank=True)
+    public_id = models.SlugField(max_length=64, unique=True, blank=True, db_index=True)
     display_name = models.CharField(max_length=40)
     age = models.PositiveSmallIntegerField(null=True, blank=True, validators=[MinValueValidator(18), MaxValueValidator(99)])
     city = models.CharField(max_length=80, blank=True)
@@ -101,6 +109,14 @@ class CompanionProfile(models.Model):
     class Meta:
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["status", "city"])]
+
+    def save(self, *args, **kwargs):
+        if not self.public_id:
+            candidate = generate_public_id(self.display_name)
+            while CompanionProfile.objects.filter(public_id=candidate).exists():
+                candidate = generate_public_id(self.display_name)
+            self.public_id = candidate
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         return f"{self.display_name} ({self.get_status_display()})"

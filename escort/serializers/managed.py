@@ -42,6 +42,7 @@ class ManagedProfileSerializer(serializers.ModelSerializer):
         model = CompanionProfile
         fields = [
             "id",
+            "public_id",
             "display_name",
             "email",
             "password",

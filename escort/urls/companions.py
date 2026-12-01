@@ -6,7 +6,7 @@ urlpatterns = [
     path("companions/", views.CompanionListView.as_view(), name="companion-list"),
     path("companions/cities/", views.CompanionCitiesView.as_view(), name="companion-cities"),
     path("companions/sections/", views.CompanionSectionsView.as_view(), name="companion-sections"),
-    path("companions/<int:pk>/", views.CompanionDetailView.as_view(), name="companion-detail"),
-    path("companions/<int:pk>/similar/", views.CompanionSimilarView.as_view(), name="companion-similar"),
-    path("companions/<int:pk>/reviews/", views.CompanionReviewsView.as_view(), name="companion-reviews"),
+    path("companions/<str:pk>/", views.CompanionDetailView.as_view(), name="companion-detail"),
+    path("companions/<str:pk>/similar/", views.CompanionSimilarView.as_view(), name="companion-similar"),
+    path("companions/<str:pk>/reviews/", views.CompanionReviewsView.as_view(), name="companion-reviews"),
 ]

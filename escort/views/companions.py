@@ -68,7 +68,7 @@ class CompanionDetailView(EscortAPIViewMixin, APIView):
     permission_classes = [AllowAny]
 
     @extend_schema(responses=CompanionDetailSerializer)
-    def get(self, request, pk: int):
+    def get(self, request, pk: str):
         viewer = _viewer(request)
         companion = selectors.companion_for_viewer(pk, viewer)
         if companion is None:
@@ -82,8 +82,8 @@ class CompanionSimilarView(EscortAPIViewMixin, APIView):
     permission_classes = [AllowAny]
 
     @extend_schema(responses=paginated(CompanionCardSerializer, "PaginatedCompanionCardList"))
-    def get(self, request, pk: int):
-        companion = get_object_or_404(selectors.public_companions(), pk=pk)
+    def get(self, request, pk: str):
+        companion = get_object_or_404(selectors.public_companions(), selectors.lookup_filter(pk))
         return Response(CompanionCardSerializer(selectors.similar(companion), many=True).data)
 
 
@@ -92,15 +92,15 @@ class CompanionReviewsView(EscortAPIViewMixin, APIView):
         return [AllowAny()] if self.request.method == "GET" else [IsAuthenticated(), IsMember()]
 
     @extend_schema(responses=paginated(ReviewSerializer, "PaginatedReviewList"))
-    def get(self, request, pk: int):
-        companion = get_object_or_404(selectors.public_companions(), pk=pk)
+    def get(self, request, pk: str):
+        companion = get_object_or_404(selectors.public_companions(), selectors.lookup_filter(pk))
         paginator = EscortPagination()
         page = paginator.paginate_queryset(selectors.visible_reviews(companion), request, view=self)
         return paginator.get_paginated_response(ReviewSerializer(page, many=True).data)
 
     @extend_schema(request=ReviewCreateSerializer, responses={201: ReviewSerializer})
-    def post(self, request, pk: int):
-        companion = get_object_or_404(selectors.public_companions(), pk=pk)
+    def post(self, request, pk: str):
+        companion = get_object_or_404(selectors.public_companions(), selectors.lookup_filter(pk))
         serializer = ReviewCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         review = review_service.create_review(author=request.user, companion=companion, **serializer.validated_data)

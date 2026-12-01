@@ -44,11 +44,19 @@ def public_companions() -> QuerySet[CompanionProfile]:
     )
 
 
-def companion_for_viewer(pk: int, viewer) -> CompanionProfile | None:
+def lookup_filter(identifier: int | str) -> Q:
+    raw = str(identifier).strip()
+    if raw.isdigit():
+        return Q(public_id=raw) | Q(pk=int(raw))
+    return Q(public_id=raw)
+
+
+def companion_for_viewer(pk: int | str, viewer) -> CompanionProfile | None:
     """A public companion, or the viewer's own profile whatever its status."""
-    found = public_companions().filter(pk=pk).first()
+    filt = lookup_filter(pk)
+    found = public_companions().filter(filt).first()
     if found is None and isinstance(viewer, Member):
-        found = _with_card_data(CompanionProfile.objects.filter(pk=pk, member=viewer)).first()
+        found = _with_card_data(CompanionProfile.objects.filter(filt, member=viewer)).first()
     return found
 
 

@@ -44,6 +44,7 @@ class BrowseVisibilityTests(EscortTestCase):
             set(card),
             {
                 "id",
+                "public_id",
                 "name",
                 "age",
                 "location",
@@ -177,6 +178,30 @@ class DetailTests(EscortTestCase):
         make_companion(email="s@x.com", name="Same", city="Miami, FL")
         res = client_for().get(url("companion-similar", me.pk))
         self.assertEqual([c["name"] for c in res.data], ["Same", "Other"])
+
+    def test_public_id_lookup_across_public_endpoints(self):
+        companion = make_companion(name="Sofia Rose")
+        other = make_companion(email="other@x.com", name="Emma", city=companion.city)
+        self.assertTrue(companion.public_id.startswith("sofia-rose-"))
+
+        detail = client_for().get(url("companion-detail", companion.public_id))
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data["id"], companion.pk)
+        self.assertEqual(detail.data["public_id"], companion.public_id)
+
+        similar = client_for().get(url("companion-similar", companion.public_id))
+        self.assertEqual(similar.status_code, 200)
+        self.assertEqual([item["public_id"] for item in similar.data], [other.public_id])
+
+        fan = make_member(email="slugfan@x.com")
+        post_review = client_for(fan).post(
+            url("companion-reviews", companion.public_id),
+            {"author_name": "Daniel K.", "rating": 5, "comment": "Unforgettable evening together."},
+        )
+        self.assertEqual(post_review.status_code, 201, post_review.data)
+        reviews = client_for().get(url("companion-reviews", companion.public_id))
+        self.assertEqual(reviews.status_code, 200)
+        self.assertEqual(len(reviews.data["results"]), 1)
 
 
 class ReviewTests(EscortTestCase):

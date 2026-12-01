@@ -7,6 +7,7 @@ from escort.selectors.social import is_online, last_seen_text, main_photo_url
 
 class OtherPartySerializer(serializers.Serializer):
     id = serializers.IntegerField(help_text="Companion profile id when the other side is a companion, else member id.")
+    public_id = serializers.CharField(allow_null=True, required=False)
     member_id = serializers.IntegerField()
     name = serializers.CharField()
     avatar = serializers.CharField(allow_null=True)
@@ -43,6 +44,7 @@ class ConversationSerializer(serializers.ModelSerializer):
             other = companion.member
             return {
                 "id": companion.pk,
+                "public_id": companion.public_id,
                 "member_id": other.pk,
                 "name": companion.display_name,
                 "avatar": main_photo_url(companion),
@@ -55,6 +57,7 @@ class ConversationSerializer(serializers.ModelSerializer):
         other = conversation.member
         return {
             "id": other.pk,
+            "public_id": None,
             "member_id": other.pk,
             "name": other.first_name,
             "avatar": None,

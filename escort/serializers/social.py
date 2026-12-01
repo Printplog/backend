@@ -18,7 +18,7 @@ class CompanionCardSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CompanionProfile
-        fields = ["id", "name", "age", "location", "rate", "image", "verified", "rating", "review_count"]
+        fields = ["id", "public_id", "name", "age", "location", "rate", "image", "verified", "rating", "review_count"]
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_image(self, companion: CompanionProfile) -> str | None:
