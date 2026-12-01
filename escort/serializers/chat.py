@@ -12,6 +12,7 @@ class OtherPartySerializer(serializers.Serializer):
     avatar = serializers.CharField(allow_null=True)
     verified = serializers.BooleanField()
     is_companion = serializers.BooleanField()
+    availability_code = serializers.CharField(allow_null=True, required=False)
     online = serializers.BooleanField()
     last_seen_text = serializers.CharField()
 
@@ -47,6 +48,7 @@ class ConversationSerializer(serializers.ModelSerializer):
                 "avatar": main_photo_url(companion),
                 "verified": bool(companion.is_verified and companion.is_live),
                 "is_companion": True,
+                "availability_code": companion.availability,
                 "online": is_online(other),
                 "last_seen_text": last_seen_text(other),
             }
@@ -58,6 +60,7 @@ class ConversationSerializer(serializers.ModelSerializer):
             "avatar": None,
             "verified": False,
             "is_companion": False,
+            "availability_code": None,
             "online": is_online(other),
             "last_seen_text": last_seen_text(other),
         }

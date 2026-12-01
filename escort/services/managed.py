@@ -136,6 +136,9 @@ def _extract_profile_fields(data: dict, *, partial: bool) -> dict:
     if "is_available_now" in data:
         out["is_available_now"] = bool(data.get("is_available_now"))
 
+    if out.get("availability") == CompanionProfile.Availability.NOT_AVAILABLE:
+        out["is_available_now"] = False
+
     if "is_verified" in data:
         out["is_verified"] = bool(data.get("is_verified"))
 
@@ -152,8 +155,8 @@ def _extract_profile_fields(data: dict, *, partial: bool) -> dict:
 
 
 @db_transaction.atomic
-def create_managed_profile(*, user, data: dict) -> CompanionProfile:
-    is_test = bool(data.get("test", True))
+def create_managed_profile(*, user, data: dict, admin_mode: bool = False) -> CompanionProfile:
+    is_test = bool(data.get("test", not admin_mode))
     raw_email = str(data.get("email") or "").strip().lower()
     if not raw_email or "@" not in raw_email:
         raise ValueError("Please enter a valid sign-in email address.")
@@ -165,10 +168,22 @@ def create_managed_profile(*, user, data: dict) -> CompanionProfile:
         raise ValueError("Please set a sign-in password of at least 4 characters.")
 
     fields = _extract_profile_fields(data, partial=False)
+    if admin_mode and "availability" not in data:
+        fields["availability"] = CompanionProfile.Availability.NOT_AVAILABLE
+        fields["is_available_now"] = False
     show_in_search = bool(data.get("show_in_search", True))
     now = timezone.now()
 
-    if not is_test:
+    if admin_mode:
+        if is_test:
+            sub_status = CompanionProfile.SubscriptionStatus.TEST
+            sub_start = None
+            sub_expires = None
+        else:
+            sub_status = CompanionProfile.SubscriptionStatus.ACTIVE
+            sub_start = now
+            sub_expires = now + timedelta(days=3650)
+    elif not is_test:
         price = managed_selectors.get_monthly_price()
         wallet = Wallet.objects.select_for_update().filter(user=user).first()
         if not wallet or wallet.spendable_balance < price:
@@ -202,13 +217,13 @@ def create_managed_profile(*, user, data: dict) -> CompanionProfile:
         member=member,
         defaults={
             "show_in_search": show_in_search,
-            "show_online": True,
+            "show_online": bool(data.get("show_online", not admin_mode)),
         },
     )
 
     companion = CompanionProfile.objects.create(
         member=member,
-        owner=user,
+        owner=None if admin_mode else user,
         managed_password=password,
         auth_token=uuid.uuid4().hex,
         is_test=is_test,

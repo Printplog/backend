@@ -26,6 +26,7 @@ class CompanionCardSerializer(serializers.ModelSerializer):
     image = serializers.SerializerMethodField()
     verified = serializers.SerializerMethodField()
     is_test_profile = serializers.SerializerMethodField()
+    availability_code = serializers.CharField(source="availability", read_only=True)
     rating = serializers.SerializerMethodField()
     review_count = serializers.SerializerMethodField()
     online = serializers.SerializerMethodField()
@@ -41,6 +42,7 @@ class CompanionCardSerializer(serializers.ModelSerializer):
             "image",
             "verified",
             "is_test_profile",
+            "availability_code",
             "rating",
             "review_count",
             "is_available_now",
@@ -71,7 +73,6 @@ class CompanionCardSerializer(serializers.ModelSerializer):
 
 class CompanionDetailSerializer(CompanionCardSerializer):
     availability = serializers.CharField(source="get_availability_display")
-    availability_code = serializers.CharField(source="availability")
     services = serializers.ListField(child=serializers.CharField())
     languages = serializers.ListField(child=serializers.CharField())
     available_days = serializers.ListField(child=serializers.CharField())

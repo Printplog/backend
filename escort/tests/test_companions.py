@@ -51,6 +51,7 @@ class BrowseVisibilityTests(EscortTestCase):
                 "image",
                 "verified",
                 "is_test_profile",
+                "availability_code",
                 "rating",
                 "review_count",
                 "is_available_now",

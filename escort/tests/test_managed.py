@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+from django.core.management import call_command
 
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -278,3 +279,40 @@ class ManagedEscortTests(TempMediaMixin, EscortTestCase):
                         self.assertIsNotNone(pub.data["test_notice"])
                     else:
                         self.assertIsNone(pub.data["test_notice"])
+
+    def test_admin_showcase_create_filter_and_not_available(self):
+        call_command("seed_escort_showcase")
+        # Showcase profiles are visible to admin even with owner=None
+        showcase_list = self.admin_client.get("/api/escort/admin/profiles/?status=showcase")
+        self.assertEqual(showcase_list.status_code, 200)
+        self.assertGreaterEqual(showcase_list.data["count"], 9)
+        self.assertIsNone(showcase_list.data["results"][0]["owner"])
+
+        # Admin can create a new showcase profile without wallet debit, defaulting to not_available
+        payload = self._create_payload(
+            display_name="Aria",
+            email="aria.showcase@escort.sharptoolz.com",
+            availability="not_available",
+            is_available_now=True,
+            is_verified=True,
+        )
+        created = self.admin_client.post("/api/escort/admin/profiles/", payload, format="json")
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertIsNone(created.data["owner"])
+        self.assertTrue(created.data["is_live"])
+        self.assertEqual(created.data["availability"], "not_available")
+        self.assertFalse(created.data["is_available_now"])
+
+        # Public card + chat OtherParty expose availability_code='not_available'
+        pub_detail = APIClient().get(f"/api/escort/companions/{created.data['id']}/")
+        self.assertEqual(pub_detail.status_code, 200)
+        self.assertEqual(pub_detail.data["availability_code"], "not_available")
+
+        visitor = make_member(email="aria_visitor@example.com", first_name="Mark")
+        conv_res = client_for(visitor).post(
+            "/api/escort/conversations/",
+            {"companion_id": created.data["id"]},
+            format="json",
+        )
+        self.assertEqual(conv_res.status_code, 201)
+        self.assertEqual(conv_res.data["other"]["availability_code"], "not_available")

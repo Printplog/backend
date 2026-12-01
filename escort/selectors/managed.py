@@ -121,7 +121,7 @@ def list_profile_conversations(companion: CompanionProfile):
 
 
 def list_admin_profiles(*, search: str = "", status_filter: str = "all") -> tuple[list[CompanionProfile], dict]:
-    base_qs = _base_managed_qs().filter(owner__isnull=False)
+    base_qs = _base_managed_qs()
     all_profiles = list(base_qs.order_by("-created_at"))
     sync_expired_profiles(all_profiles)
 
@@ -134,6 +134,7 @@ def list_admin_profiles(*, search: str = "", status_filter: str = "all") -> tupl
     stats = {
         "total_profiles": len(all_profiles),
         "live_profiles": sum(1 for p in all_profiles if p.effective_subscription_status == "active"),
+        "showcase_profiles": sum(1 for p in all_profiles if p.owner_id is None),
         "test_profiles": sum(1 for p in all_profiles if p.effective_subscription_status == "test"),
         "expired_profiles": sum(1 for p in all_profiles if p.effective_subscription_status == "expired"),
         "hidden_profiles": sum(1 for p in all_profiles if _is_hidden(p)),
@@ -155,6 +156,12 @@ def list_admin_profiles(*, search: str = "", status_filter: str = "all") -> tupl
 
     if status_filter in ("active", "live"):
         filtered = [p for p in filtered if p.effective_subscription_status == "active"]
+    elif status_filter == "showcase":
+        filtered = [p for p in filtered if p.owner_id is None]
+    elif status_filter == "user_owned":
+        filtered = [p for p in filtered if p.owner_id is not None]
+    elif status_filter == "not_available":
+        filtered = [p for p in filtered if p.availability == CompanionProfile.Availability.NOT_AVAILABLE]
     elif status_filter == "test":
         filtered = [p for p in filtered if p.effective_subscription_status == "test"]
     elif status_filter == "expired":

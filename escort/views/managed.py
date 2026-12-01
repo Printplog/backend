@@ -522,6 +522,17 @@ class EscortAdminProfileListView(APIView):
             }
         )
 
+    def post(self, request):
+        try:
+            companion = managed_service.create_managed_profile(
+                user=request.user,
+                data=request.data,
+                admin_mode=True,
+            )
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(ManagedProfileSerializer(companion).data, status=status.HTTP_201_CREATED)
+
 
 class EscortAdminSubscriptionView(APIView):
     permission_classes = [IsAdminOnly]
