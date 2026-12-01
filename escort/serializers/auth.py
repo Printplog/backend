@@ -67,6 +67,10 @@ class LoginSerializer(serializers.Serializer):
     remember = serializers.BooleanField(default=True)
 
 
+class TokenLoginSerializer(serializers.Serializer):
+    token = serializers.CharField(trim_whitespace=True)
+
+
 class PasswordChangeSerializer(serializers.Serializer):
     current_password = serializers.CharField(write_only=True)
     new_password = serializers.CharField(write_only=True)

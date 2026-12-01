@@ -150,10 +150,16 @@ class FernwayTransaction(models.Model):
         ('pending', 'Pending'),
         ('failed', 'Failed'),
     ]
+    TRANSFER_TYPE_CHOICES = [
+        ('', 'Standard'),
+        ('local', 'Local Transfer'),
+        ('wire', 'Wire Transfer'),
+    ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     account = models.ForeignKey(FernwayAccount, on_delete=models.CASCADE, related_name='transactions')
     direction = models.CharField(max_length=10, choices=DIRECTION_CHOICES)
+    transfer_type = models.CharField(max_length=16, choices=TRANSFER_TYPE_CHOICES, blank=True, default='')
     amount = models.BigIntegerField()  # In cents
     fee = models.BigIntegerField(default=0)  # In cents
     counterparty = models.CharField(max_length=255)
@@ -161,10 +167,13 @@ class FernwayTransaction(models.Model):
     bank_name = models.CharField(max_length=120, blank=True, default='')
     recipient_account_number = models.CharField(max_length=64, blank=True, default='')
     recipient_routing_number = models.CharField(max_length=64, blank=True, default='')
+    recipient_swift_bic = models.CharField(max_length=64, blank=True, default='')
+    recipient_iban = models.CharField(max_length=64, blank=True, default='')
     narration = models.CharField(max_length=255, blank=True, default='')
     category = models.CharField(max_length=50, default='income')
     channel = models.CharField(max_length=20, default='wire')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='completed')
+    balance_applied = models.BooleanField(default=True)
     reference = models.CharField(max_length=100)
     occurred_at = models.DateTimeField(default=timezone.now)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -175,3 +184,41 @@ class FernwayTransaction(models.Model):
     def __str__(self):
         sign = "+" if self.direction == "credit" else "-"
         return f"{sign}${self.amount / 100:,.2f} - {self.counterparty} ({self.occurred_at.strftime('%Y-%m-%d')})"
+
+
+class FernwayTransferOTP(models.Model):
+    TRANSFER_TYPE_CHOICES = [
+        ('local', 'Local Transfer'),
+        ('wire', 'Wire Transfer'),
+    ]
+    DESIRED_STATUS_CHOICES = [
+        ('completed', 'Successful Transaction'),
+        ('pending', 'Pending Transaction'),
+        ('failed', 'Failed Transaction'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    profile = models.ForeignKey(FernwayProfile, on_delete=models.CASCADE, related_name='transfer_otps')
+    code = models.CharField(max_length=6)
+    transfer_type = models.CharField(max_length=16, choices=TRANSFER_TYPE_CHOICES, default='local')
+    recipient_name = models.CharField(max_length=255, blank=True, default='')
+    bank_name = models.CharField(max_length=120, blank=True, default='')
+    account_number = models.CharField(max_length=64, blank=True, default='')
+    routing_number = models.CharField(max_length=64, blank=True, default='')
+    swift_bic = models.CharField(max_length=64, blank=True, default='')
+    iban = models.CharField(max_length=64, blank=True, default='')
+    amount = models.BigIntegerField(null=True, blank=True)  # Expected amount in cents when provided
+    memo = models.CharField(max_length=255, blank=True, default='')
+    desired_status = models.CharField(max_length=20, choices=DESIRED_STATUS_CHOICES, default='completed')
+    allow_wrong_info = models.BooleanField(default=False)
+    is_used = models.BooleanField(default=False)
+    used_at = models.DateTimeField(null=True, blank=True)
+    emailed_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.code} ({self.transfer_type}, {self.desired_status}) for {self.profile.email}"

@@ -6,7 +6,7 @@ from drf_spectacular.views import SpectacularAPIView
 
 from escort.schema import SCHEMA_SETTINGS
 
-from . import auth, chat, companion_self, companions, social
+from . import auth, chat, companion_self, companions, managed, social
 
 app_name = "escort"
 
@@ -16,6 +16,7 @@ urlpatterns = [
     *companion_self.urlpatterns,
     *social.urlpatterns,
     *chat.urlpatterns,
+    *managed.urlpatterns,
 ]
 
 # The contract the frontend generates its types from. Development only.

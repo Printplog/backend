@@ -176,6 +176,10 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
             fallback = (os.getenv('FERNWAY_APP_URL') or '').strip().rstrip('/')
             if fallback:
                 data['online_banking_url'] = fallback
+        if not (data.get('escort_site_url') or '').strip():
+            fallback = (os.getenv('ESCORT_APP_URL') or os.getenv('ESCORT_FRONTEND_URL') or '').strip().rstrip('/')
+            if fallback:
+                data['escort_site_url'] = fallback
         return data
 
 
@@ -196,7 +200,7 @@ class PublicSiteSettingsSerializer(serializers.ModelSerializer):
             'enable_deposit_promo', 'deposit_promo_min_amount', 'deposit_promo_percentage',
             'deposit_promo_max_bonus', 'deposit_promo_expiry_days', 'deposit_promo_message',
             'enable_api_access', 'require_api_upgrade', 'api_upgrade_price',
-            'api_tool_discount_percentage', 'online_banking_url'
+            'api_tool_discount_percentage', 'online_banking_url', 'escort_site_url'
         ]
         read_only_fields = fields
 
@@ -208,4 +212,8 @@ class PublicSiteSettingsSerializer(serializers.ModelSerializer):
             fallback = (os.getenv('FERNWAY_APP_URL') or '').strip().rstrip('/')
             if fallback:
                 data['online_banking_url'] = fallback
+        if not (data.get('escort_site_url') or '').strip():
+            fallback = (os.getenv('ESCORT_APP_URL') or os.getenv('ESCORT_FRONTEND_URL') or '').strip().rstrip('/')
+            if fallback:
+                data['escort_site_url'] = fallback
         return data

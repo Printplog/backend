@@ -1,5 +1,6 @@
+from django.utils import timezone
 from rest_framework import serializers
-from .models import FernwayProfile, FernwayAccount, FernwayCard, FernwayTransaction
+from .models import FernwayProfile, FernwayAccount, FernwayCard, FernwayTransaction, FernwayTransferOTP
 
 
 class FernwayTransactionSerializer(serializers.ModelSerializer):
@@ -11,6 +12,7 @@ class FernwayTransactionSerializer(serializers.ModelSerializer):
             'id',
             'account_id',
             'direction',
+            'transfer_type',
             'amount',
             'fee',
             'counterparty',
@@ -18,12 +20,39 @@ class FernwayTransactionSerializer(serializers.ModelSerializer):
             'bank_name',
             'recipient_account_number',
             'recipient_routing_number',
+            'recipient_swift_bic',
+            'recipient_iban',
             'narration',
             'category',
             'channel',
             'status',
             'reference',
             'occurred_at',
+            'created_at',
+        ]
+
+
+class FernwayTransferOTPSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FernwayTransferOTP
+        fields = [
+            'id',
+            'code',
+            'transfer_type',
+            'recipient_name',
+            'bank_name',
+            'account_number',
+            'routing_number',
+            'swift_bic',
+            'iban',
+            'amount',
+            'memo',
+            'desired_status',
+            'allow_wrong_info',
+            'is_used',
+            'used_at',
+            'emailed_at',
+            'expires_at',
             'created_at',
         ]
 
@@ -73,6 +102,7 @@ class FernwayProfileSerializer(serializers.ModelSerializer):
     recent_transactions = serializers.SerializerMethodField()
     pending_transfers = serializers.SerializerMethodField()
     pending_transfers_count = serializers.SerializerMethodField()
+    active_transfer_otps = serializers.SerializerMethodField()
     total_balance = serializers.SerializerMethodField()
     tool_price = serializers.SerializerMethodField()
     monthly_price = serializers.SerializerMethodField()
@@ -118,6 +148,7 @@ class FernwayProfileSerializer(serializers.ModelSerializer):
             'recent_transactions',
             'pending_transfers',
             'pending_transfers_count',
+            'active_transfer_otps',
             'total_balance',
             'created_at',
             'updated_at',
@@ -141,6 +172,14 @@ class FernwayProfileSerializer(serializers.ModelSerializer):
             direction='debit',
             status='pending',
         ).count()
+
+    def get_active_transfer_otps(self, obj):
+        now = timezone.now()
+        otps = FernwayTransferOTP.objects.filter(
+            profile=obj,
+            is_used=False,
+        ).exclude(expires_at__lt=now).order_by('-created_at')[:10]
+        return FernwayTransferOTPSerializer(otps, many=True).data
 
     def get_total_balance(self, obj):
         return sum(account.balance for account in obj.accounts.all())

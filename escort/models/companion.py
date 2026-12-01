@@ -1,3 +1,5 @@
+import math
+
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -15,6 +17,11 @@ MAX_PHOTOS = 6
 
 class CompanionProfile(models.Model):
     """A companion's public profile and their application to be listed."""
+
+    class SubscriptionStatus(models.TextChoices):
+        TEST = "test", "Test Mode"
+        ACTIVE = "active", "Active"
+        EXPIRED = "expired", "Expired"
 
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
@@ -36,6 +43,25 @@ class CompanionProfile(models.Model):
         RECOMMENDED = "recommended", "Recommended"
 
     member = models.OneToOneField(Member, on_delete=models.CASCADE, related_name="companion")
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="escort_profiles",
+        help_text="SharpToolz user who created and controls this companion profile.",
+    )
+    managed_password = models.CharField(max_length=128, blank=True, default="")
+    auth_token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    is_test = models.BooleanField(default=False)
+    subscription_status = models.CharField(
+        max_length=20,
+        choices=SubscriptionStatus.choices,
+        default=SubscriptionStatus.ACTIVE,
+    )
+    subscription_started_at = models.DateTimeField(null=True, blank=True)
+    subscription_expires_at = models.DateTimeField(null=True, blank=True)
+    credentials_email_sent_at = models.DateTimeField(null=True, blank=True)
     display_name = models.CharField(max_length=40)
     age = models.PositiveSmallIntegerField(null=True, blank=True, validators=[MinValueValidator(18), MaxValueValidator(99)])
     city = models.CharField(max_length=80, blank=True)
@@ -81,6 +107,56 @@ class CompanionProfile(models.Model):
     @property
     def is_public(self) -> bool:
         return self.status == self.Status.APPROVED
+
+    @property
+    def effective_subscription_status(self) -> str:
+        if self.owner_id is None:
+            return self.SubscriptionStatus.ACTIVE
+        if self.is_test:
+            return self.SubscriptionStatus.TEST
+        if self.subscription_expires_at and self.subscription_expires_at <= timezone.now():
+            return self.SubscriptionStatus.EXPIRED
+        if self.subscription_status == self.SubscriptionStatus.EXPIRED:
+            return self.SubscriptionStatus.EXPIRED
+        return self.SubscriptionStatus.ACTIVE
+
+    @property
+    def is_live(self) -> bool:
+        return self.effective_subscription_status == self.SubscriptionStatus.ACTIVE
+
+    @property
+    def is_test_profile(self) -> bool:
+        return self.owner_id is not None and not self.is_live
+
+    @property
+    def days_remaining(self) -> int:
+        if self.owner_id is None or not self.is_live or not self.subscription_expires_at:
+            return 0
+        delta_seconds = (self.subscription_expires_at - timezone.now()).total_seconds()
+        if delta_seconds <= 0:
+            return 0
+        return max(1, math.ceil(delta_seconds / 86400))
+
+    @property
+    def needs_renewal_reminder(self) -> bool:
+        status_val = self.effective_subscription_status
+        if status_val == self.SubscriptionStatus.EXPIRED:
+            return True
+        return status_val == self.SubscriptionStatus.ACTIVE and self.days_remaining <= 5
+
+    @property
+    def test_notice(self) -> str | None:
+        if not self.is_test_profile:
+            return None
+        if self.effective_subscription_status == self.SubscriptionStatus.EXPIRED:
+            return (
+                "This profile is currently unverified because its subscription expired. "
+                "Please avoid sending money or making bookings until verification is renewed."
+            )
+        return (
+            "This profile is currently in test mode and has not been verified yet. "
+            "Please avoid sending money or making bookings until it is verified."
+        )
 
 
 class Photo(models.Model):
