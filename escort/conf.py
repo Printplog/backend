@@ -9,7 +9,10 @@ import os
 from django.conf import settings
 
 # Where links in emails point (password reset, email confirmation).
-FRONTEND_URL = os.getenv("ESCORT_FRONTEND_URL", "http://localhost:5180").rstrip("/")
+_DEFAULT_FRONTEND_URL = (
+    "https://escort.sharptoolz.com" if getattr(settings, "IS_PRODUCTION", False) else "http://localhost:5180"
+)
+FRONTEND_URL = os.getenv("ESCORT_FRONTEND_URL", _DEFAULT_FRONTEND_URL).rstrip("/")
 FROM_EMAIL = os.getenv("ESCORT_FROM_EMAIL") or settings.DEFAULT_FROM_EMAIL
 
 SESSION_COOKIE_NAME = "ec_session"
