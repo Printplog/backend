@@ -12,7 +12,14 @@ class MemberSessionScheme(OpenApiAuthenticationExtension):
 
 
 def only_escort_endpoints(endpoints):
-    return [e for e in endpoints if e[0].startswith("/api/escort/") and not e[0].startswith("/api/escort/schema")]
+    return [
+        e
+        for e in endpoints
+        if e[0].startswith("/api/escort/")
+        and not e[0].startswith("/api/escort/schema")
+        and not e[0].startswith("/api/escort/manage")
+        and not e[0].startswith("/api/escort/admin")
+    ]
 
 
 SCHEMA_SETTINGS = {

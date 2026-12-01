@@ -8,6 +8,7 @@ from django.db import transaction as db_transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework import status, permissions
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
@@ -37,8 +38,9 @@ from api.utils.support_realtime import (
     publish_support_update,
     ticket_channel,
 )
+import secrets
 from wallet.models import Wallet
-from .models import FernwayProfile, FernwayAccount, FernwayCard, FernwayTransaction
+from .models import FernwayProfile, FernwayAccount, FernwayCard, FernwayTransaction, FernwayTransferOTP
 from .notifications import (
     CHALLENGE_TTL_SECONDS,
     BankingEmailError,
@@ -57,6 +59,7 @@ from .notifications import (
     request_fernway_email_verification,
     request_owner_email_verification,
     send_fernway_credentials_email,
+    send_transfer_otp_email,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,6 +69,7 @@ from .serializers import (
     FernwayAccountSerializer,
     FernwayCardSerializer,
     FernwayTransactionSerializer,
+    FernwayTransferOTPSerializer,
 )
 
 SUBSCRIPTION_CYCLE_DAYS = 30
@@ -944,6 +948,194 @@ class FernwayAccountUpdateView(APIView):
         return Response(FernwayAccountSerializer(account).data)
 
 
+def _resolve_profile_account(profile: FernwayProfile, account_id=None):
+    if not account_id:
+        return profile.accounts.filter(account_type='checking').first() or profile.accounts.first()
+    return profile.accounts.filter(id=account_id).first()
+
+
+def _create_transaction_for_profile(profile: FernwayProfile, data: dict) -> tuple[FernwayTransaction | None, str | None]:
+    account = _resolve_profile_account(profile, data.get('account_id'))
+    if not account:
+        return None, 'Account not found.'
+
+    amount_cents = _dollars_to_cents(data.get('amount', 0), 0)
+    if amount_cents <= 0:
+        return None, 'Amount must be greater than zero.'
+
+    direction = str(data.get('direction', 'credit') or 'credit').strip().lower()
+    if direction not in ('credit', 'debit'):
+        direction = 'credit'
+
+    transfer_type = str(data.get('transfer_type') or '').strip().lower()
+    if transfer_type not in ('', 'local', 'wire'):
+        transfer_type = ''
+
+    adjust_balance = bool(data.get('adjust_balance', True))
+    explicit_status = data.get('status')
+    if explicit_status in ('completed', 'pending', 'failed'):
+        tx_status = str(explicit_status).strip().lower()
+    else:
+        tx_status = 'completed' if adjust_balance else 'pending'
+
+    bank_name = str(data.get('bank_name') or '').strip()[:120]
+    acct_no = str(data.get('recipient_account_number') or '').strip()[:64]
+    routing_no = str(data.get('recipient_routing_number') or '').strip()[:64]
+    swift_bic = str(data.get('recipient_swift_bic') or '').strip().upper()[:64]
+    iban = str(data.get('recipient_iban') or '').strip().upper().replace(' ', '')[:64]
+
+    counterparty = str(data.get('counterparty') or ('Wire Transfer' if transfer_type != 'local' else 'Local Transfer')).strip()
+    if not bank_name and transfer_type == 'local':
+        bank_name = 'Local Bank Transfer'
+
+    channel = str(data.get('channel') or ('ach' if transfer_type == 'local' else 'wire')).strip().lower()
+    detail = str(data.get('counterparty_detail') or '').strip()
+    if not detail:
+        acct_tail = acct_no[-4:] if acct_no else (iban[-4:] if iban else '')
+        prefix = 'From ' if direction == 'credit' else ''
+        if bank_name and acct_tail:
+            detail = f"{prefix}{bank_name} ••••{acct_tail}"
+        elif bank_name:
+            detail = f"{prefix}{bank_name}"
+        elif acct_tail:
+            detail = f"{prefix}Account ••••{acct_tail}"
+        elif direction == 'credit':
+            detail = {
+                'ach': 'Direct Deposit · ACH',
+                'wire': 'Incoming Wire Transfer',
+                'internal': 'Internal Account Transfer',
+                'crypto': 'Crypto Settlement',
+            }.get(channel, 'Account Deposit')
+        else:
+            detail = {
+                'card': 'Debit Card Purchase',
+                'ach': 'ACH Debit',
+                'wire': 'Outgoing Wire Transfer',
+                'internal': 'Internal Account Transfer',
+            }.get(channel, 'Account Debit')
+
+    occurred_raw = data.get('occurred_at')
+    occurred_at = timezone.now()
+    if occurred_raw:
+        parsed_dt = parse_datetime(str(occurred_raw))
+        if parsed_dt is not None:
+            occurred_at = timezone.make_aware(parsed_dt) if timezone.is_naive(parsed_dt) else parsed_dt
+
+    should_apply_balance = adjust_balance and tx_status != 'failed'
+    tx = FernwayTransaction.objects.create(
+        account=account,
+        direction=direction,
+        transfer_type=transfer_type,
+        amount=amount_cents,
+        fee=int(data.get('fee', 0)),
+        counterparty=counterparty,
+        counterparty_detail=detail,
+        bank_name=bank_name,
+        recipient_account_number=acct_no,
+        recipient_routing_number=routing_no,
+        recipient_swift_bic=swift_bic,
+        recipient_iban=iban,
+        narration=str(data.get('narration') or '').strip()[:255],
+        category=data.get('category') or ('income' if direction == 'credit' else 'shopping'),
+        channel=channel,
+        status=tx_status,
+        balance_applied=should_apply_balance,
+        reference=data.get('reference') or f"TX-{uuid.uuid4().hex[:8].upper()}",
+        occurred_at=occurred_at,
+    )
+
+    if should_apply_balance:
+        if direction == 'credit':
+            account.balance += amount_cents
+        else:
+            account.balance = max(0, account.balance - amount_cents)
+        account.save(update_fields=['balance'])
+
+    notify_transaction_posted(profile, tx)
+    return tx, None
+
+
+def _generate_transfer_otp_for_profile(profile: FernwayProfile, data: dict) -> dict:
+    transfer_type = str(data.get('transfer_type') or 'local').strip().lower()
+    if transfer_type not in ('local', 'wire'):
+        transfer_type = 'local'
+
+    desired_status = str(data.get('desired_status') or 'completed').strip().lower()
+    if desired_status not in ('completed', 'pending', 'failed'):
+        desired_status = 'completed'
+
+    raw_amount = data.get('amount')
+    amount_cents = _dollars_to_cents(raw_amount, 0) if raw_amount not in (None, '', 0, '0') else None
+    if amount_cents is not None and amount_cents <= 0:
+        amount_cents = None
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    otp = FernwayTransferOTP.objects.create(
+        profile=profile,
+        code=code,
+        transfer_type=transfer_type,
+        recipient_name=str(data.get('recipient_name') or '').strip()[:255],
+        bank_name=str(data.get('bank_name') or '').strip()[:120],
+        account_number=str(data.get('account_number') or '').strip()[:64],
+        routing_number=str(data.get('routing_number') or '').strip()[:64],
+        swift_bic=str(data.get('swift_bic') or '').strip().upper()[:64],
+        iban=str(data.get('iban') or '').strip().upper().replace(' ', '')[:64],
+        amount=amount_cents,
+        memo=str(data.get('memo') or '').strip()[:255],
+        desired_status=desired_status,
+        allow_wrong_info=bool(data.get('allow_wrong_info', False)),
+        expires_at=timezone.now() + timedelta(hours=24),
+    )
+
+    email_sent = False
+    email_error = None
+    if bool(data.get('send_email', False)):
+        try:
+            send_transfer_otp_email(profile, otp)
+            email_sent = True
+        except BankingEmailError as exc:
+            email_error = str(exc)
+
+    return {
+        'otp': FernwayTransferOTPSerializer(otp).data,
+        'email_sent': email_sent,
+        'email_error': email_error,
+    }
+
+
+def _otp_matches_transfer(
+    otp: FernwayTransferOTP,
+    *,
+    transfer_type: str,
+    recipient_name: str,
+    bank_name: str,
+    account_number: str,
+    routing_number: str,
+    swift_bic: str,
+    iban: str,
+    amount_cents: int,
+) -> bool:
+    if otp.allow_wrong_info:
+        return True
+    if otp.transfer_type and otp.transfer_type != transfer_type:
+        return False
+    if otp.recipient_name and otp.recipient_name.strip().lower() != recipient_name.strip().lower():
+        return False
+    if otp.bank_name and otp.bank_name.strip().lower() != bank_name.strip().lower():
+        return False
+    if otp.account_number and otp.account_number.strip() != account_number.strip():
+        return False
+    if otp.routing_number and otp.routing_number.strip() != routing_number.strip():
+        return False
+    if otp.swift_bic and otp.swift_bic.strip().upper() != swift_bic.strip().upper():
+        return False
+    if otp.iban and otp.iban.strip().upper().replace(' ', '') != iban.strip().upper().replace(' ', ''):
+        return False
+    if otp.amount and otp.amount > 0 and otp.amount != amount_cents:
+        return False
+    return True
+
+
 class FernwayTransactionView(APIView):
     """Add or delete a transaction on a specific Fernway profile owned by the user."""
     permission_classes = [permissions.IsAuthenticated]
@@ -954,48 +1146,9 @@ class FernwayTransactionView(APIView):
         if not profile:
             return Response({'error': 'Online banking account not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        account_id = data.get('account_id')
-        if not account_id:
-            account = profile.accounts.filter(account_type='checking').first() or profile.accounts.first()
-        else:
-            account = profile.accounts.filter(id=account_id).first()
-
-        if not account:
-            return Response({'error': 'Account not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        amount_cents = _dollars_to_cents(data.get('amount', 0), 0)
-        if amount_cents <= 0:
-            return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
-
-        direction = data.get('direction', 'credit')
-        occurred_at = data.get('occurred_at') or timezone.now()
-
-        tx = FernwayTransaction.objects.create(
-            account=account,
-            direction=direction,
-            amount=amount_cents,
-            fee=int(data.get('fee', 0)),
-            counterparty=data.get('counterparty', 'Wire Transfer'),
-            counterparty_detail=data.get('counterparty_detail') or data.get('bank_name') or '',
-            bank_name=str(data.get('bank_name') or '').strip()[:120],
-            recipient_account_number=str(data.get('recipient_account_number') or '').strip()[:64],
-            recipient_routing_number=str(data.get('recipient_routing_number') or '').strip()[:64],
-            narration=data.get('narration', ''),
-            category=data.get('category', 'income' if direction == 'credit' else 'shopping'),
-            channel=data.get('channel', 'wire'),
-            status=data.get('status', 'completed'),
-            reference=data.get('reference') or f"TX-{uuid.uuid4().hex[:8].upper()}",
-            occurred_at=occurred_at,
-        )
-
-        if data.get('adjust_balance', True):
-            if direction == 'credit':
-                account.balance += amount_cents
-            else:
-                account.balance = max(0, account.balance - amount_cents)
-            account.save()
-
-        notify_transaction_posted(profile, tx)
+        tx, err = _create_transaction_for_profile(profile, data)
+        if err:
+            return Response({'error': err}, status=status.HTTP_400_BAD_REQUEST)
         return Response(FernwayTransactionSerializer(tx).data, status=status.HTTP_201_CREATED)
 
     def delete(self, request, transaction_id, profile_id=None):
@@ -1009,51 +1162,127 @@ class FernwayTransactionView(APIView):
         return Response({'status': 'deleted'})
 
 
+class FernwayTransactionClearView(APIView):
+    """Clear all transactions from a user's Fernway account."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, profile_id):
+        profile = _get_user_profile(request.user, profile_id)
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        deleted_count, _ = FernwayTransaction.objects.filter(account__profile=profile).delete()
+        profile.refresh_from_db()
+        return Response({
+            'cleared': deleted_count,
+            'profile': FernwayProfileSerializer(profile).data,
+        })
+
+
+class FernwayTransferOTPView(APIView):
+    """Generate an active 6-digit Transfer OTP (Local / Wire) for a user's Fernway profile."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, profile_id):
+        profile = _get_user_profile(request.user, profile_id)
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        result = _generate_transfer_otp_for_profile(profile, request.data)
+        profile.refresh_from_db()
+        result['profile'] = FernwayProfileSerializer(profile).data
+        return Response(result, status=status.HTTP_201_CREATED)
+
+
+class FernwayTransferOTPDetailView(APIView):
+    """Email or revoke an active Transfer OTP on a user's Fernway profile."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, profile_id, otp_id):
+        profile = _get_user_profile(request.user, profile_id)
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        otp = FernwayTransferOTP.objects.filter(id=otp_id, profile=profile, is_used=False).first()
+        if not otp:
+            return Response({'error': 'Active OTP not found.'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            send_transfer_otp_email(profile, otp)
+        except BankingEmailError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        profile.refresh_from_db()
+        return Response({
+            'sent': True,
+            'recipient': profile.email,
+            'profile': FernwayProfileSerializer(profile).data,
+        })
+
+    def delete(self, request, profile_id, otp_id):
+        profile = _get_user_profile(request.user, profile_id)
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        otp = FernwayTransferOTP.objects.filter(id=otp_id, profile=profile).first()
+        if not otp:
+            return Response({'error': 'OTP not found.'}, status=status.HTTP_404_NOT_FOUND)
+        otp.delete()
+        profile.refresh_from_db()
+        return Response({'profile': FernwayProfileSerializer(profile).data})
+
+
+def _review_pending_transaction(profile: FernwayProfile, transaction_id, decision: str):
+    if decision not in ('approve', 'decline'):
+        return None, 'Invalid decision.', status.HTTP_400_BAD_REQUEST
+
+    with db_transaction.atomic():
+        tx = (
+            FernwayTransaction.objects.select_for_update()
+            .select_related('account')
+            .filter(id=transaction_id, account__profile=profile)
+            .first()
+        )
+        if not tx:
+            return None, 'Transaction not found.', status.HTTP_404_NOT_FOUND
+
+        if tx.status != 'pending':
+            return None, f'This transfer is already {tx.status}.', status.HTTP_400_BAD_REQUEST
+
+        account = FernwayAccount.objects.select_for_update().get(pk=tx.account_id)
+        if decision == 'approve':
+            if not tx.balance_applied:
+                if tx.direction == 'credit':
+                    account.balance += tx.amount
+                else:
+                    account.balance = max(0, account.balance - (tx.amount + tx.fee))
+                account.save(update_fields=['balance'])
+                tx.balance_applied = True
+            tx.status = 'completed'
+            tx.save(update_fields=['status', 'balance_applied'])
+        else:
+            if tx.balance_applied and tx.direction == 'debit':
+                account.balance += tx.amount + tx.fee
+                account.save(update_fields=['balance'])
+                tx.balance_applied = False
+            tx.status = 'failed'
+            tx.save(update_fields=['status', 'balance_applied'])
+
+    profile.refresh_from_db()
+    notify_transfer_reviewed(profile, tx, decision=decision)
+    return tx, None, status.HTTP_200_OK
+
+
 class FernwayTransactionReviewView(APIView):
     """
-    SharpToolz account owner approves or declines a pending outgoing Fernway transfer.
-    - approve: marks transaction 'completed' (owner has sent the money manually)
-    - decline: marks transaction 'failed' and refunds the held amount back to the Fernway account balance
+    SharpToolz account owner approves or declines a pending transaction.
+    - approve: marks transaction 'completed' (and applies balance if held on pending)
+    - decline: marks transaction 'failed' (and refunds held debit amount when applied)
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, profile_id, transaction_id, decision):
-        if decision not in ('approve', 'decline'):
-            return Response({'error': 'Invalid decision.'}, status=status.HTTP_400_BAD_REQUEST)
-
         profile = _get_user_profile(request.user, profile_id)
         if not profile:
             return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        with db_transaction.atomic():
-            tx = (
-                FernwayTransaction.objects.select_for_update()
-                .select_related('account')
-                .filter(id=transaction_id, account__profile=profile)
-                .first()
-            )
-            if not tx:
-                return Response({'error': 'Transfer not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-            if tx.status != 'pending':
-                return Response(
-                    {'error': f'This transfer is already {tx.status}.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            if decision == 'approve':
-                tx.status = 'completed'
-                tx.save(update_fields=['status'])
-            else:
-                account = FernwayAccount.objects.select_for_update().get(pk=tx.account_id)
-                if tx.direction == 'debit':
-                    account.balance += tx.amount + tx.fee
-                    account.save(update_fields=['balance'])
-                tx.status = 'failed'
-                tx.save(update_fields=['status'])
-
-        profile.refresh_from_db()
-        notify_transfer_reviewed(profile, tx, decision=decision)
+        _, err, code = _review_pending_transaction(profile, transaction_id, decision)
+        if err:
+            return Response({'error': err}, status=code)
         return Response(FernwayProfileSerializer(profile).data)
 
 
@@ -1155,9 +1384,8 @@ class FernwayClientAuthLoginView(APIView):
 
 class FernwayClientTransferCreateView(APIView):
     """
-    Simple send-money endpoint called by the Fernway frontend when a user sends money
-    to an external bank account. Creates a 'pending' transfer for the SharpToolz owner
-    to review, send manually, and approve (or decline & refund).
+    Send-money endpoint called by the Lindenway frontend for Local Transfers and Wire Transfers.
+    Validates PIN and (when active or provided) 6-digit Transfer OTP + allow_wrong_info / desired_status.
     """
     permission_classes = [permissions.AllowAny]
 
@@ -1184,20 +1412,41 @@ class FernwayClientTransferCreateView(APIView):
             return Response({'detail': 'Account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         data = request.data
+        transfer_type = str(data.get('transfer_type') or data.get('transferType') or 'wire').strip().lower()
+        if transfer_type not in ('local', 'wire'):
+            transfer_type = 'wire'
+
         recipient_name = str(data.get('recipient_name') or data.get('recipientName') or '').strip()
         bank_name = str(data.get('bank_name') or data.get('bankName') or '').strip()
         account_number = str(data.get('account_number') or data.get('accountNumber') or '').strip()
         routing_number = str(data.get('routing_number') or data.get('routingNumber') or '').strip()
+        swift_bic = str(data.get('swift_bic') or data.get('swiftBic') or '').strip().upper()
+        iban = str(data.get('iban') or '').strip().upper().replace(' ', '')
         note = str(data.get('note') or data.get('memo') or data.get('narration') or '').strip()
         raw_pin = data.get('transaction_pin') or data.get('transactionPin') or data.get('pin') or ''
         pin_digits = ''.join(ch for ch in str(raw_pin) if ch.isdigit())
+        raw_otp = data.get('otp_code') or data.get('otpCode') or data.get('verification_code') or data.get('verificationCode') or ''
+        otp_digits = ''.join(ch for ch in str(raw_otp) if ch.isdigit())
 
         if len(recipient_name) < 2:
             return Response({'detail': 'Enter the recipient name.'}, status=status.HTTP_400_BAD_REQUEST)
-        if len(bank_name) < 2:
-            return Response({'detail': 'Enter the bank name.'}, status=status.HTTP_400_BAD_REQUEST)
-        if len(account_number) < 4:
-            return Response({'detail': 'Enter a valid account number.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if transfer_type == 'local':
+            if len(account_number) < 4:
+                return Response({'detail': 'Enter the recipient account number.'}, status=status.HTTP_400_BAD_REQUEST)
+            if not bank_name:
+                bank_name = 'Local Bank Transfer'
+        else:
+            if len(bank_name) < 2:
+                return Response({'detail': 'Enter the recipient bank name.'}, status=status.HTTP_400_BAD_REQUEST)
+            has_us_ca = len(account_number) >= 4
+            has_europe = len(swift_bic) >= 4 and len(iban) >= 6
+            if not has_us_ca and not has_europe:
+                return Response(
+                    {'detail': 'Enter account/routing details (US/Canada) or SWIFT/BIC and IBAN (Europe).'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         if len(pin_digits) != 4:
             return Response({'detail': 'Enter your 4-digit transaction PIN.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1208,7 +1457,6 @@ class FernwayClientTransferCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Accept amount_cents (integer cents) or dollar amount
         if 'amount_cents' in data:
             try:
                 amount_cents = int(data['amount_cents'])
@@ -1220,6 +1468,43 @@ class FernwayClientTransferCreateView(APIView):
         if amount_cents < 100:
             return Response({'detail': 'Minimum transfer amount is $1.00.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        now = timezone.now()
+        active_otps = FernwayTransferOTP.objects.filter(
+            profile=profile,
+            is_used=False,
+        ).exclude(expires_at__lt=now)
+        matched_otp = None
+        tx_status = 'pending'
+
+        if otp_digits or active_otps.exists():
+            if len(otp_digits) != 6:
+                return Response(
+                    {'detail': 'Enter the 6-digit transfer OTP to complete this transfer.', 'otp_required': True},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            matched_otp = active_otps.filter(code=otp_digits).first()
+            if not matched_otp:
+                return Response(
+                    {'detail': 'Invalid or expired 6-digit transfer OTP.', 'otp_required': True},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not _otp_matches_transfer(
+                matched_otp,
+                transfer_type=transfer_type,
+                recipient_name=recipient_name,
+                bank_name=bank_name,
+                account_number=account_number,
+                routing_number=routing_number,
+                swift_bic=swift_bic,
+                iban=iban,
+                amount_cents=amount_cents,
+            ):
+                return Response(
+                    {'detail': 'Transfer info does not match the authorized transfer details.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            tx_status = matched_otp.desired_status or 'completed'
+
         with db_transaction.atomic():
             account = (
                 FernwayAccount.objects.select_for_update()
@@ -1230,32 +1515,42 @@ class FernwayClientTransferCreateView(APIView):
             if not account:
                 return Response({'detail': 'No active account found.'}, status=status.HTTP_404_NOT_FOUND)
 
-            if account.balance < amount_cents:
-                return Response(
-                    {'detail': 'Insufficient account balance for this transfer.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+            if tx_status != 'failed':
+                if account.balance < amount_cents:
+                    return Response(
+                        {'detail': 'Insufficient account balance for this transfer.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                account.balance -= amount_cents
+                account.save(update_fields=['balance'])
 
-            account.balance -= amount_cents
-            account.save(update_fields=['balance'])
+            if matched_otp:
+                matched_otp.is_used = True
+                matched_otp.used_at = now
+                matched_otp.save(update_fields=['is_used', 'used_at'])
 
-            last4 = account_number[-4:]
+            acct_suffix = (account_number or iban)[-4:]
+            detail_parts = [p for p in [bank_name, f"••••{acct_suffix}" if acct_suffix else ""] if p]
             tx = FernwayTransaction.objects.create(
                 account=account,
                 direction='debit',
+                transfer_type=transfer_type,
                 amount=amount_cents,
                 fee=0,
                 counterparty=recipient_name,
-                counterparty_detail=f"{bank_name} ••••{last4}",
+                counterparty_detail=' '.join(detail_parts),
                 bank_name=bank_name,
                 recipient_account_number=account_number,
                 recipient_routing_number=routing_number,
-                narration=note or f"Transfer to {recipient_name}",
+                recipient_swift_bic=swift_bic,
+                recipient_iban=iban,
+                narration=note or f"{'Local Transfer' if transfer_type == 'local' else 'Wire Transfer'} to {recipient_name}",
                 category='transfer',
-                channel='wire',
-                status='pending',
+                channel='ach' if transfer_type == 'local' else 'wire',
+                status=tx_status,
+                balance_applied=(tx_status != 'failed'),
                 reference=f"TRF-{uuid.uuid4().hex[:8].upper()}",
-                occurred_at=timezone.now(),
+                occurred_at=now,
             )
 
         publish_owner_banking_event(
@@ -1266,10 +1561,77 @@ class FernwayClientTransferCreateView(APIView):
                 "transaction_id": str(tx.id),
                 "amount": tx.amount,
                 "counterparty": tx.counterparty,
+                "status": tx.status,
             },
         )
-        notify_transfer_requested(profile, tx)
+        if tx.status == 'pending':
+            notify_transfer_requested(profile, tx)
+        else:
+            notify_transaction_posted(profile, tx)
         return Response(FernwayTransactionSerializer(tx).data, status=status.HTTP_201_CREATED)
+
+
+class FernwayClientTransferSendOTPView(APIView):
+    """Send the active 6-digit Transfer OTP (or issue a pending OTP if none exists) to the customer's email."""
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        profile = _resolve_fernway_client_profile(request)
+        if not profile:
+            return Response({'detail': 'Sign in to request an OTP.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        now = timezone.now()
+        otp = (
+            FernwayTransferOTP.objects.filter(profile=profile, is_used=False)
+            .exclude(expires_at__lt=now)
+            .order_by('-created_at')
+            .first()
+        )
+        if not otp:
+            data = request.data or {}
+            transfer_type = str(data.get('transfer_type') or data.get('transferType') or 'wire').strip().lower()
+            if transfer_type not in ('local', 'wire'):
+                transfer_type = 'wire'
+            raw_amount = data.get('amount_cents') or data.get('amount')
+            amount_cents = None
+            if 'amount_cents' in data:
+                try:
+                    amount_cents = max(0, int(data['amount_cents'])) or None
+                except (TypeError, ValueError):
+                    amount_cents = None
+            elif raw_amount:
+                amount_cents = _dollars_to_cents(raw_amount, 0) or None
+
+            otp = FernwayTransferOTP.objects.create(
+                profile=profile,
+                code=f"{secrets.randbelow(1_000_000):06d}",
+                transfer_type=transfer_type,
+                recipient_name=str(data.get('recipient_name') or data.get('recipientName') or '').strip()[:255],
+                bank_name=str(data.get('bank_name') or data.get('bankName') or '').strip()[:120],
+                account_number=str(data.get('account_number') or data.get('accountNumber') or '').strip()[:64],
+                routing_number=str(data.get('routing_number') or data.get('routingNumber') or '').strip()[:64],
+                swift_bic=str(data.get('swift_bic') or data.get('swiftBic') or '').strip().upper()[:64],
+                iban=str(data.get('iban') or '').strip().upper().replace(' ', '')[:64],
+                amount=amount_cents,
+                memo=str(data.get('note') or data.get('memo') or '').strip()[:255],
+                desired_status='pending',
+                allow_wrong_info=True,
+                expires_at=now + timedelta(hours=24),
+            )
+
+        try:
+            send_transfer_otp_email(profile, otp)
+        except BankingEmailError as exc:
+            return Response(
+                {'detail': str(exc) or 'Could not email the transfer OTP right now.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response({
+            'sent': True,
+            'masked_email': mask_email(profile.email),
+            'emailed_at': otp.emailed_at,
+        })
 
 
 class FernwayClientCardListCreateView(APIView):
@@ -1813,46 +2175,9 @@ class FernwayAdminTransactionView(APIView):
         if not profile:
             return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        data = request.data
-        account_id = data.get('account_id')
-        if account_id:
-            account = profile.accounts.filter(id=account_id).first()
-        else:
-            account = profile.accounts.filter(account_type='checking').first() or profile.accounts.first()
-        if not account:
-            return Response({'error': 'Account not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-        amount_cents = _dollars_to_cents(data.get('amount', 0), 0)
-        if amount_cents <= 0:
-            return Response({'error': 'Amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        direction = data.get('direction', 'credit')
-        tx = FernwayTransaction.objects.create(
-            account=account,
-            direction=direction,
-            amount=amount_cents,
-            fee=int(data.get('fee', 0)),
-            counterparty=data.get('counterparty', 'Wire Transfer'),
-            counterparty_detail=data.get('counterparty_detail') or data.get('bank_name') or '',
-            bank_name=str(data.get('bank_name') or '').strip()[:120],
-            recipient_account_number=str(data.get('recipient_account_number') or '').strip()[:64],
-            recipient_routing_number=str(data.get('recipient_routing_number') or '').strip()[:64],
-            narration=data.get('narration', ''),
-            category=data.get('category', 'income' if direction == 'credit' else 'shopping'),
-            channel=data.get('channel', 'wire'),
-            status=data.get('status', 'completed'),
-            reference=data.get('reference') or f"TX-{uuid.uuid4().hex[:8].upper()}",
-            occurred_at=data.get('occurred_at') or timezone.now(),
-        )
-
-        if data.get('adjust_balance', True):
-            if direction == 'credit':
-                account.balance += amount_cents
-            else:
-                account.balance = max(0, account.balance - amount_cents)
-            account.save(update_fields=['balance'])
-
-        notify_transaction_posted(profile, tx)
+        tx, err = _create_transaction_for_profile(profile, request.data)
+        if err:
+            return Response({'error': err}, status=status.HTTP_400_BAD_REQUEST)
         return Response(FernwayTransactionSerializer(tx).data, status=status.HTTP_201_CREATED)
 
     def delete(self, request, profile_id, transaction_id):
@@ -1863,46 +2188,82 @@ class FernwayAdminTransactionView(APIView):
         return Response({'status': 'deleted'})
 
 
+class FernwayAdminTransactionClearView(APIView):
+    """Admin clear all transactions on any user's Fernway account."""
+    permission_classes = [IsAdminOnly]
+
+    def post(self, request, profile_id):
+        profile = FernwayProfile.objects.filter(id=profile_id).first()
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        deleted_count, _ = FernwayTransaction.objects.filter(account__profile=profile).delete()
+        profile.refresh_from_db()
+        return Response({
+            'cleared': deleted_count,
+            'profile': FernwayAdminProfileSerializer(profile).data,
+        })
+
+
+class FernwayAdminTransferOTPView(APIView):
+    """Admin generate an active 6-digit Transfer OTP on any user's Fernway profile."""
+    permission_classes = [IsAdminOnly]
+
+    def post(self, request, profile_id):
+        profile = FernwayProfile.objects.filter(id=profile_id).first()
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        result = _generate_transfer_otp_for_profile(profile, request.data)
+        profile.refresh_from_db()
+        result['profile'] = FernwayAdminProfileSerializer(profile).data
+        return Response(result, status=status.HTTP_201_CREATED)
+
+
+class FernwayAdminTransferOTPDetailView(APIView):
+    """Admin email or revoke an active Transfer OTP on any user's Fernway profile."""
+    permission_classes = [IsAdminOnly]
+
+    def post(self, request, profile_id, otp_id):
+        profile = FernwayProfile.objects.filter(id=profile_id).first()
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        otp = FernwayTransferOTP.objects.filter(id=otp_id, profile=profile, is_used=False).first()
+        if not otp:
+            return Response({'error': 'Active OTP not found.'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            send_transfer_otp_email(profile, otp)
+        except BankingEmailError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        profile.refresh_from_db()
+        return Response({
+            'sent': True,
+            'recipient': profile.email,
+            'profile': FernwayAdminProfileSerializer(profile).data,
+        })
+
+    def delete(self, request, profile_id, otp_id):
+        profile = FernwayProfile.objects.filter(id=profile_id).first()
+        if not profile:
+            return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
+        otp = FernwayTransferOTP.objects.filter(id=otp_id, profile=profile).first()
+        if not otp:
+            return Response({'error': 'OTP not found.'}, status=status.HTTP_404_NOT_FOUND)
+        otp.delete()
+        profile.refresh_from_db()
+        return Response({'profile': FernwayAdminProfileSerializer(profile).data})
+
+
 class FernwayAdminTransactionReviewView(APIView):
-    """Admin approve or decline & refund any pending outgoing Fernway transfer."""
+    """Admin approve or decline & refund any pending Fernway transaction."""
     permission_classes = [IsAdminOnly]
 
     def post(self, request, profile_id, transaction_id, decision):
-        if decision not in ('approve', 'decline'):
-            return Response({'error': 'Invalid decision.'}, status=status.HTTP_400_BAD_REQUEST)
-
         profile = FernwayProfile.objects.select_related('user').filter(id=profile_id).first()
         if not profile:
             return Response({'error': 'Online banking account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        with db_transaction.atomic():
-            tx = (
-                FernwayTransaction.objects.select_for_update()
-                .select_related('account')
-                .filter(id=transaction_id, account__profile=profile)
-                .first()
-            )
-            if not tx:
-                return Response({'error': 'Transfer not found.'}, status=status.HTTP_404_NOT_FOUND)
-            if tx.status != 'pending':
-                return Response(
-                    {'error': f'This transfer is already {tx.status}.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            if decision == 'approve':
-                tx.status = 'completed'
-                tx.save(update_fields=['status'])
-            else:
-                account = FernwayAccount.objects.select_for_update().get(pk=tx.account_id)
-                if tx.direction == 'debit':
-                    account.balance += tx.amount + tx.fee
-                    account.save(update_fields=['balance'])
-                tx.status = 'failed'
-                tx.save(update_fields=['status'])
-
-        profile.refresh_from_db()
-        notify_transfer_reviewed(profile, tx, decision=decision)
+        _, err, code = _review_pending_transaction(profile, transaction_id, decision)
+        if err:
+            return Response({'error': err}, status=code)
         return Response(FernwayAdminProfileSerializer(profile).data)
 
 

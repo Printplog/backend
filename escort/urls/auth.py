@@ -6,6 +6,7 @@ urlpatterns = [
     path("auth/csrf/", auth.CsrfView.as_view(), name="auth-csrf"),
     path("auth/signup/", auth.SignupView.as_view(), name="auth-signup"),
     path("auth/login/", auth.LoginView.as_view(), name="auth-login"),
+    path("auth/token-login/", auth.TokenLoginView.as_view(), name="auth-token-login"),
     path("auth/logout/", auth.LogoutView.as_view(), name="auth-logout"),
     path("auth/me/", auth.MeView.as_view(), name="auth-me"),
     path("auth/sessions/", auth.SessionsView.as_view(), name="auth-sessions"),

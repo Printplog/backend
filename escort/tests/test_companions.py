@@ -42,7 +42,20 @@ class BrowseVisibilityTests(EscortTestCase):
         card = client_for().get(url("companion-list")).data["results"][0]
         self.assertEqual(
             set(card),
-            {"id", "name", "age", "location", "rate", "image", "verified", "rating", "review_count", "is_available_now", "online"},
+            {
+                "id",
+                "name",
+                "age",
+                "location",
+                "rate",
+                "image",
+                "verified",
+                "is_test_profile",
+                "rating",
+                "review_count",
+                "is_available_now",
+                "online",
+            },
         )
         self.assertEqual(card["rating"], 4.0)
         self.assertEqual(card["review_count"], 1)

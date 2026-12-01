@@ -1,3 +1,4 @@
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from escort.models import CompanionProfile, Photo, VerificationRequest
@@ -116,6 +117,9 @@ class OwnProfileSerializer(_EditableFieldsMixin):
     photos = OwnPhotoSerializer(many=True, read_only=True)
     languages = serializers.ListField(child=serializers.CharField(max_length=30), required=False, max_length=10)
     verification = serializers.SerializerMethodField()
+    is_test_profile = serializers.SerializerMethodField()
+    test_notice = serializers.SerializerMethodField()
+    show_in_search = serializers.SerializerMethodField()
 
     class Meta:
         model = CompanionProfile
@@ -123,6 +127,9 @@ class OwnProfileSerializer(_EditableFieldsMixin):
             "id",
             "status",
             "is_verified",
+            "is_test_profile",
+            "test_notice",
+            "show_in_search",
             "rejection_reason",
             "submitted_at",
             "display_name",
@@ -148,6 +155,9 @@ class OwnProfileSerializer(_EditableFieldsMixin):
             "id",
             "status",
             "is_verified",
+            "is_test_profile",
+            "test_notice",
+            "show_in_search",
             "rejection_reason",
             "submitted_at",
             "is_available_now",
@@ -166,6 +176,17 @@ class OwnProfileSerializer(_EditableFieldsMixin):
     def get_verification(self, obj: CompanionProfile) -> dict | None:
         verification = getattr(obj, "verification", None)
         return VerificationStatusSerializer(verification).data if verification else None
+
+    def get_is_test_profile(self, obj: CompanionProfile) -> bool:
+        return obj.is_test_profile
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_test_notice(self, obj: CompanionProfile) -> str | None:
+        return obj.test_notice
+
+    def get_show_in_search(self, obj: CompanionProfile) -> bool:
+        settings_row = getattr(obj.member, "settings", None)
+        return bool(settings_row.show_in_search) if settings_row is not None else True
 
     def validate_bio(self, value: str) -> str:
         if value and len(value) < BIO_MIN:

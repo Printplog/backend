@@ -710,39 +710,121 @@ def send_fernway_credentials_email(profile) -> str:
 def notify_transaction_posted(profile, tx):
     amount_str = _format_usd_cents(tx.amount)
     is_credit = tx.direction == "credit"
+    is_pending = tx.status == "pending"
     sign_amount = f"+{amount_str}" if is_credit else f"-{amount_str}"
     when = _format_timestamp(tx.occurred_at)
     details = [
         {"label": "Amount", "value": sign_amount, "highlight": True, "mono": True},
-        {"label": "Type", "value": "Deposit / Credit" if is_credit else "Debit / Expense"},
-        {"label": "Counterparty", "value": tx.counterparty},
-        {"label": "Description", "value": tx.narration or tx.counterparty_detail or "Account activity"},
+        {"label": "Status", "value": "Pending" if is_pending else ("Failed" if tx.status == "failed" else "Completed")},
+        {"label": "Type", "value": "Deposit / Credit" if is_credit else "Debit / Payment"},
+        {"label": "From" if is_credit else "To / Merchant", "value": tx.counterparty},
+    ]
+    if tx.counterparty_detail:
+        details.append({"label": "Source Bank" if is_credit else "Account / Details", "value": tx.counterparty_detail})
+    details += [
+        {"label": "Memo", "value": tx.narration or "Account activity"},
         {"label": "Reference", "value": tx.reference, "mono": True},
         {"label": "Posted", "value": when},
     ]
 
     def _run():
         portal_host = _fernway_portal_host()
-        _send_fernway_customer_email(
-            profile=profile,
-            subject=(
+        if is_pending:
+            subject = (
+                f"Pending Deposit: {sign_amount} from {tx.counterparty}"
+                if is_credit
+                else f"Pending Debit: {sign_amount} to {tx.counterparty}"
+            )
+            badge = "Pending Deposit" if is_credit else "Pending Debit"
+            title = "Incoming deposit is pending" if is_credit else "Transaction is pending"
+            intro = (
+                f"Hi {profile.first_name}, a deposit of {amount_str} from {tx.counterparty} is currently pending and will reflect in your available balance once cleared."
+                if is_credit
+                else f"Hi {profile.first_name}, a debit of {amount_str} ({tx.counterparty}) is currently pending on your Lindenway account."
+            )
+        else:
+            subject = (
                 f"Deposit Received: {sign_amount} from {tx.counterparty}"
                 if is_credit
                 else f"Debit Alert: {sign_amount} at {tx.counterparty}"
-            ),
-            badge="Credit Alert" if is_credit else "Debit Alert",
-            title="Funds credited to your account" if is_credit else "New account debit posted",
-            intro=(
+            )
+            badge = "Credit Alert" if is_credit else "Debit Alert"
+            title = "Funds credited to your account" if is_credit else "New account debit posted"
+            intro = (
                 f"Hi {profile.first_name}, {amount_str} from {tx.counterparty} has been credited to your Lindenway balance."
                 if is_credit
                 else f"Hi {profile.first_name}, a debit of {amount_str} ({tx.counterparty}) was posted to your Lindenway account."
-            ),
+            )
+
+        _send_fernway_customer_email(
+            profile=profile,
+            subject=subject,
+            badge=badge,
+            title=title,
+            intro=intro,
             details=details,
             footer_note=f"Sign in at {portal_host} to review your full statement.",
             event_tag="transaction_posted",
         )
 
     _dispatch_best_effort(_run)
+
+
+def send_transfer_otp_email(profile, otp) -> str:
+    """Email a 6-digit Transfer Authorization OTP directly to the account holder's email."""
+    recipient = (getattr(profile, "email", "") or "").strip()
+    if not recipient or "@" not in recipient:
+        raise BankingEmailError("This banking account does not have a valid sign-in email.")
+    if not _smtp_configured():
+        raise BankingEmailError("SMTP email is not configured.")
+
+    transfer_label = "Wire Transfer" if otp.transfer_type == "wire" else "Local Transfer"
+    details = [
+        {"label": "Transfer OTP Code", "value": otp.code, "mono": True, "highlight": True},
+        {"label": "Transfer Type", "value": transfer_label},
+    ]
+    if otp.recipient_name:
+        details.append({"label": "Recipient", "value": otp.recipient_name})
+    if otp.bank_name:
+        details.append({"label": "Bank", "value": otp.bank_name})
+    if otp.amount and otp.amount > 0:
+        details.append({"label": "Amount", "value": _format_usd_cents(otp.amount), "mono": True})
+    if otp.memo:
+        details.append({"label": "Memo", "value": otp.memo})
+
+    portal_host = _fernway_portal_host()
+    context = {
+        "badge": "Transfer Authorization",
+        "title": f"{otp.code} is your transfer code",
+        "intro": f"Hi {profile.first_name or 'there'}, use the 6-digit one-time code below to authorize your {transfer_label.lower()} on Lindenway.",
+        "details": details,
+        "footer_note": f"Do not share this code unless you requested this transfer on {portal_host}.",
+        "portal_host": portal_host,
+        "current_year": timezone.now().year,
+    }
+    html = render_to_string("emails/banking/fernway_alert.html", context)
+    text_lines = [
+        f"Lindenway — Transfer Authorization OTP: {otp.code}",
+        context["intro"],
+        "",
+    ] + [f"{row['label']}: {row['value']}" for row in details]
+    text = strip_tags("\n".join(text_lines))
+
+    email_id = _send_smtp_email(
+        from_email=settings.FERNWAY_SECURITY_FROM_EMAIL,
+        recipient=recipient,
+        subject=f"{otp.code} is your Lindenway transfer OTP",
+        html=html,
+        text=text,
+        tags=[
+            {"name": "product", "value": "fernway"},
+            {"name": "purpose", "value": "transfer_otp"},
+        ],
+        idempotency_key=f"fw-transfer-otp-{otp.id}-{uuid.uuid4().hex[:8]}",
+    )
+    otp.emailed_at = timezone.now()
+    otp.save(update_fields=["emailed_at"])
+    return email_id
 
 
 def notify_account_updated(profile, *, changes: list[str]):

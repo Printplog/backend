@@ -334,6 +334,161 @@ class FernwayMultiAccountSubscriptionTests(TestCase):
         self.assertEqual(decline_res.status_code, 200)
         self.assertEqual(decline_res.json()['accounts'][0]['balance'], 34500000)
 
+    def test_local_wire_transfer_otp_and_clear_all(self):
+        email = 'otpuser@realinbox.test'
+        verify_token = self._verify_email(self.client, email)
+        created = self.client.post('/api/fernway/accounts/', {
+            'test': True,
+            'first_name': 'Otp',
+            'last_name': 'Tester',
+            'email': email,
+            'email_verification_token': verify_token,
+            'password': 'password123',
+            'transaction_pin': '1234',
+            'account_balance': '50000.00',
+        }, format='json').json()
+        pid = created['id']
+        fw_token = created['auth_token']
+        anon = APIClient()
+
+        # 1. Owner generates Local Transfer OTP (strict match, desired_status=completed) and emails it
+        sent = []
+        with patch('banking.notifications._send_smtp_email', side_effect=lambda **kw: sent.append(kw) or 'otp-id'):
+            otp_res = self.client.post(f'/api/fernway/accounts/{pid}/transfer-otp/', {
+                'transfer_type': 'local',
+                'recipient_name': 'Alice Local',
+                'account_number': '5544332211',
+                'amount': '250.00',
+                'memo': 'Rent',
+                'desired_status': 'completed',
+                'allow_wrong_info': False,
+                'send_email': True,
+            }, format='json')
+        self.assertEqual(otp_res.status_code, 201)
+        otp1 = otp_res.json()['otp']
+        self.assertTrue(otp_res.json()['email_sent'])
+        self.assertEqual(len(otp1['code']), 6)
+        self.assertEqual(len(sent), 1)
+        self.assertIn(otp1['code'], sent[0]['subject'])
+
+        # Missing or mismatched info is rejected while OTP has allow_wrong_info=False
+        missing_otp = anon.post('/api/fernway/client/transfers/', {
+            'transfer_type': 'local',
+            'recipient_name': 'Alice Local',
+            'account_number': '5544332211',
+            'amount_cents': 25000,
+            'transaction_pin': '1234',
+        }, format='json', HTTP_X_FERNWAY_TOKEN=fw_token)
+        self.assertEqual(missing_otp.status_code, 400)
+
+        wrong_info = anon.post('/api/fernway/client/transfers/', {
+            'transfer_type': 'local',
+            'recipient_name': 'Wrong Person',
+            'account_number': '5544332211',
+            'amount_cents': 25000,
+            'transaction_pin': '1234',
+            'otp_code': otp1['code'],
+        }, format='json', HTTP_X_FERNWAY_TOKEN=fw_token)
+        self.assertEqual(wrong_info.status_code, 400)
+
+        # Matching transfer succeeds immediately as 'completed' and deducts balance
+        ok_local = anon.post('/api/fernway/client/transfers/', {
+            'transfer_type': 'local',
+            'recipient_name': 'Alice Local',
+            'account_number': '5544332211',
+            'amount_cents': 25000,
+            'memo': 'Rent',
+            'transaction_pin': '1234',
+            'otp_code': otp1['code'],
+        }, format='json', HTTP_X_FERNWAY_TOKEN=fw_token)
+        self.assertEqual(ok_local.status_code, 201)
+        self.assertEqual(ok_local.json()['status'], 'completed')
+        self.assertEqual(ok_local.json()['transfer_type'], 'local')
+
+        # 2. Wire Transfer (Europe SWIFT/IBAN) with allow_wrong_info=True and desired_status=failed
+        otp_wire_res = self.client.post(f'/api/fernway/accounts/{pid}/transfer-otp/', {
+            'transfer_type': 'wire',
+            'recipient_name': 'Hans Euro',
+            'bank_name': 'Deutsche Bank',
+            'swift_bic': 'DEUTDEFF',
+            'iban': 'DE89370400440532013000',
+            'amount': '1000.00',
+            'desired_status': 'failed',
+            'allow_wrong_info': True,
+        }, format='json')
+        self.assertEqual(otp_wire_res.status_code, 201)
+        otp2 = otp_wire_res.json()['otp']
+
+        # Client triggers email resend for active OTP
+        with patch('banking.notifications._send_smtp_email', return_value='otp-mail-2'):
+            client_mail = anon.post(
+                '/api/fernway/client/transfers/send-otp/',
+                {},
+                format='json',
+                HTTP_X_FERNWAY_TOKEN=fw_token,
+            )
+        self.assertEqual(client_mail.status_code, 200)
+        self.assertTrue(client_mail.json()['sent'])
+
+        # Submitting totally different info succeeds under allow_wrong_info=True and lands with status='failed'
+        ok_wire = anon.post('/api/fernway/client/transfers/', {
+            'transfer_type': 'wire',
+            'recipient_name': 'Different Person',
+            'bank_name': 'Barclays UK',
+            'swift_bic': 'BARCGB22',
+            'iban': 'GB29NWBK60161331926819',
+            'amount_cents': 150000,
+            'transaction_pin': '1234',
+            'otp_code': otp2['code'],
+        }, format='json', HTTP_X_FERNWAY_TOKEN=fw_token)
+        self.assertEqual(ok_wire.status_code, 201)
+        self.assertEqual(ok_wire.json()['status'], 'failed')
+        self.assertEqual(ok_wire.json()['recipient_swift_bic'], 'BARCGB22')
+
+        # Balance reflects only the completed $250 deduction ($50,000 - $250 = $49,750)
+        profile_after = self.client.get(f'/api/fernway/accounts/{pid}/').json()
+        self.assertEqual(profile_after['accounts'][0]['balance'], 4975000)
+
+        # 3. Credit deposit captures source bank origin cleanly; adjust_balance=False posts as pending & releases on approve
+        with patch('banking.notifications._send_smtp_email', return_value='deposit-mail'):
+            dep_res = self.client.post(f'/api/fernway/accounts/{pid}/transaction/', {
+                'direction': 'credit',
+                'amount': '1250.00',
+                'counterparty': 'Apex Holdings Payroll',
+                'bank_name': 'JPMorgan Chase',
+                'recipient_account_number': '4821',
+                'channel': 'ach',
+                'narration': 'Direct deposit payroll',
+            }, format='json')
+        self.assertEqual(dep_res.status_code, 201)
+        self.assertEqual(dep_res.json()['counterparty_detail'], 'From JPMorgan Chase ••••4821')
+
+        with patch('banking.notifications._send_smtp_email', return_value='pending-mail'):
+            pending_dep = self.client.post(f'/api/fernway/accounts/{pid}/transaction/', {
+                'direction': 'credit',
+                'amount': '500.00',
+                'counterparty': 'Pending Wire Escrow',
+                'bank_name': 'Citibank NA',
+                'adjust_balance': False,
+            }, format='json')
+        self.assertEqual(pending_dep.status_code, 201)
+        self.assertEqual(pending_dep.json()['status'], 'pending')
+
+        bal_before_release = self.client.get(f'/api/fernway/accounts/{pid}/').json()['accounts'][0]['balance']
+        self.assertEqual(bal_before_release, 5100000)  # $49,750 + $1,250 completed; +$500 is still pending
+
+        release_res = self.client.post(
+            f"/api/fernway/accounts/{pid}/transaction/{pending_dep.json()['id']}/approve/"
+        )
+        self.assertEqual(release_res.status_code, 200)
+        self.assertEqual(release_res.json()['accounts'][0]['balance'], 5150000)
+
+        # 4. Clear All removes every transaction cleanly
+        clear_res = self.client.post(f'/api/fernway/accounts/{pid}/transactions/clear/')
+        self.assertEqual(clear_res.status_code, 200)
+        self.assertGreater(clear_res.json()['cleared'], 0)
+        self.assertEqual(clear_res.json()['profile']['recent_transactions'], [])
+
     def test_dual_branded_notifications_and_card_sync_via_smtp(self):
         verified_email = 'customer@realinbox.test'
         verify_token = self._verify_email(self.client, verified_email)

@@ -24,19 +24,39 @@ class CompanionCardSerializer(serializers.ModelSerializer):
     location = serializers.CharField(source="city")
     rate = serializers.IntegerField(source="hourly_rate", allow_null=True)
     image = serializers.SerializerMethodField()
-    verified = serializers.BooleanField(source="is_verified")
+    verified = serializers.SerializerMethodField()
+    is_test_profile = serializers.SerializerMethodField()
     rating = serializers.SerializerMethodField()
     review_count = serializers.SerializerMethodField()
     online = serializers.SerializerMethodField()
 
     class Meta:
         model = CompanionProfile
-        fields = ["id", "name", "age", "location", "rate", "image", "verified", "rating", "review_count", "is_available_now", "online"]
+        fields = [
+            "id",
+            "name",
+            "age",
+            "location",
+            "rate",
+            "image",
+            "verified",
+            "is_test_profile",
+            "rating",
+            "review_count",
+            "is_available_now",
+            "online",
+        ]
         read_only_fields = fields
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_image(self, obj: CompanionProfile) -> str | None:
         return _main_photo_url(obj)
+
+    def get_verified(self, obj: CompanionProfile) -> bool:
+        return bool(obj.is_verified and obj.is_live)
+
+    def get_is_test_profile(self, obj: CompanionProfile) -> bool:
+        return obj.is_test_profile
 
     @extend_schema_field(serializers.FloatField(allow_null=True))
     def get_rating(self, obj: CompanionProfile) -> float | None:
@@ -59,6 +79,7 @@ class CompanionDetailSerializer(CompanionCardSerializer):
     is_favourite = serializers.SerializerMethodField()
     last_seen_text = serializers.SerializerMethodField()
     is_own_profile = serializers.SerializerMethodField()
+    test_notice = serializers.SerializerMethodField()
 
     class Meta(CompanionCardSerializer.Meta):
         fields = CompanionCardSerializer.Meta.fields + [
@@ -77,6 +98,7 @@ class CompanionDetailSerializer(CompanionCardSerializer):
             "is_favourite",
             "last_seen_text",
             "is_own_profile",
+            "test_notice",
         ]
         read_only_fields = fields
 
@@ -92,6 +114,10 @@ class CompanionDetailSerializer(CompanionCardSerializer):
     def get_is_own_profile(self, obj: CompanionProfile) -> bool:
         viewer = self.context.get("viewer")
         return getattr(viewer, "pk", None) == obj.member_id
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_test_notice(self, obj: CompanionProfile) -> str | None:
+        return obj.test_notice
 
 
 class SectionsSerializer(serializers.Serializer):

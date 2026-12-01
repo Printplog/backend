@@ -7,7 +7,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from escort.auth import AuthThrottle, EmailThrottle, EscortAPIViewMixin, current_session, end_session, start_session
-from escort.models import MemberSession
+from escort.models import CompanionProfile, MemberSession
 from escort.serializers.auth import (
     DeleteAccountSerializer,
     DetailSerializer,
@@ -18,6 +18,7 @@ from escort.serializers.auth import (
     PasswordResetSerializer,
     SessionSerializer,
     SignupSerializer,
+    TokenLoginSerializer,
     TokenSerializer,
 )
 from escort.services import auth as auth_service
@@ -69,6 +70,32 @@ class LoginView(EscortAPIViewMixin, APIView):
         member = auth_service.authenticate(email=data["email"], password=data["password"])
         response = Response(MeSerializer(member).data)
         start_session(request, response, member, remember=data["remember"])
+        return response
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class TokenLoginView(EscortAPIViewMixin, APIView):
+    """One-click login for SharpToolz-managed companion accounts launched via ?token=..."""
+
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthThrottle]
+
+    @extend_schema(request=TokenLoginSerializer, responses=MeSerializer)
+    def post(self, request):
+        from rest_framework.exceptions import AuthenticationFailed
+
+        serializer = TokenLoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        token = serializer.validated_data["token"]
+        companion = (
+            CompanionProfile.objects.select_related("member")
+            .filter(auth_token=token, owner__isnull=False, member__is_active=True)
+            .first()
+        )
+        if companion is None:
+            raise AuthenticationFailed("Invalid or expired launch token.")
+        response = Response(MeSerializer(companion.member).data)
+        start_session(request, response, companion.member, remember=True)
         return response
 
 

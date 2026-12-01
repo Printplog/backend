@@ -1,6 +1,8 @@
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.db import connection
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -168,3 +170,78 @@ class ChatTests(EscortTestCase):
         view = MessageListView()
         view.request = type("R", (), {"method": "POST"})()
         self.assertTrue(any(isinstance(t, MessageThrottle) for t in view.get_throttles()))
+
+    @override_settings(
+        PUSHER_APP_ID="12345",
+        PUSHER_KEY="public-key",
+        PUSHER_SECRET="private-secret",
+        PUSHER_CLUSTER="eu",
+    )
+    def test_pusher_realtime_config_auth_and_events(self):
+        cid = self.start()
+        outsider = client_for(make_member(email="outsider2@example.com"))
+
+        cfg = self.client.get(url("conversations-realtime"))
+        self.assertEqual(cfg.status_code, 200)
+        self.assertTrue(cfg.data["enabled"])
+        self.assertEqual(cfg.data["key"], "public-key")
+        self.assertEqual(cfg.data["cluster"], "eu")
+        self.assertEqual(cfg.data["member_channel"], f"private-escort-member-{self.me.pk}")
+
+        # Member & participant conversation channel auth succeeds; outsider or other member fails 403
+        self.assertEqual(
+            self.client.post(
+                url("conversations-realtime-auth"),
+                {"socket_id": "123.456", "channel_name": f"private-escort-member-{self.me.pk}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                url("conversations-realtime-auth"),
+                {"socket_id": "123.456", "channel_name": f"private-escort-conv-{cid}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            outsider.post(
+                url("conversations-realtime-auth"),
+                {"socket_id": "123.456", "channel_name": f"private-escort-conv-{cid}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            outsider.post(
+                url("conversations-realtime-auth"),
+                {"socket_id": "123.456", "channel_name": f"private-escort-member-{self.me.pk}"},
+            ).status_code,
+            403,
+        )
+
+        # Sending, typing, and reading broadcast Pusher events (respecting read_receipts=False)
+        events = []
+
+        def record_event(channels, event, payload):
+            events.append((channels, event, payload))
+            return True
+
+        with patch("escort.realtime._publish_pusher_event", side_effect=record_event):
+            self.assertEqual(
+                self.client.post(url("conversation-typing", cid), {"is_typing": True}).status_code,
+                200,
+            )
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.send(cid, "Hey there!").status_code, 201)
+            self.assertEqual(self.sofia_client.post(url("conversation-read", cid)).status_code, 200)
+
+            self.sofia.member.settings.read_receipts = False
+            self.sofia.member.settings.save()
+            with self.captureOnCommitCallbacks(execute=True):
+                self.send(cid, "Hidden read?")
+            self.sofia_client.post(url("conversation-read", cid))
+
+        event_names = [e[1] for e in events]
+        self.assertEqual(
+            event_names,
+            ["escort.typing", "escort.message", "escort.read", "escort.message"],
+        )
