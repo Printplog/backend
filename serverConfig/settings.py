@@ -617,6 +617,7 @@ DEFAULT_CORS_ORIGINS = [
     "https://lindenwaybank.com",
     "https://www.lindenwaybank.com",
     "https://fernway.sharptoolz.com",
+    "https://escort.sharptoolz.com",
     "https://docs-maker-demo.vercel.app",
     "https://order-tracker-demo.vercel.app",
     "http://38.242.198.49",
@@ -635,6 +636,7 @@ DEFAULT_CSRF_ORIGINS = [
     "https://lindenwaybank.com",
     "https://www.lindenwaybank.com",
     "https://fernway.sharptoolz.com",
+    "https://escort.sharptoolz.com",
 ]
 
 CORS_ALLOWED_ORIGINS = env_list(
