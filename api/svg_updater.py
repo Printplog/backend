@@ -51,6 +51,54 @@ def _barcode_keeps_aspect(symbology: str) -> bool:
     return bool(symbology) and symbology.lower() in _BARCODE_FIXED_ASPECT
 
 
+def _apply_svg_image_filter(root: etree._Element, el: etree._Element, field: Dict[str, Any]) -> None:
+    """Attach an SVG <filter> for .grayscale / .invert on depends/fixed image elements."""
+    requires_gs = bool(field.get("requiresGrayscale"))
+    requires_inv = bool(field.get("requiresInvert"))
+    if not requires_gs and not requires_inv:
+        return
+
+    try:
+        gs_intensity = max(0.0, min(100.0, float(field.get("grayscaleIntensity") if field.get("grayscaleIntensity") is not None else 100)))
+    except (TypeError, ValueError):
+        gs_intensity = 100.0
+    try:
+        inv_intensity = max(0.0, min(100.0, float(field.get("invertIntensity") if field.get("invertIntensity") is not None else 100)))
+    except (TypeError, ValueError):
+        inv_intensity = 100.0
+
+    inv_alpha = (inv_intensity / 100.0) if requires_inv else 0.0
+    gs_alpha = (gs_intensity / 100.0) if requires_gs else 0.0
+    if inv_alpha == 0.0 and gs_alpha == 0.0:
+        return
+
+    svg_ns = "http://www.w3.org/2000/svg"
+    defs = root.find(f"{{{svg_ns}}}defs")
+    if defs is None:
+        defs = root.find("defs")
+    if defs is None:
+        defs = etree.Element(f"{{{svg_ns}}}defs")
+        root.insert(0, defs)
+
+    safe_id = re.sub(r"[^a-zA-Z0-9]", "_", str(field.get("id") or "img"))
+    filter_id = f"_imgf_{safe_id}" if requires_inv else f"_gs_{safe_id}"
+
+    existing = root.xpath(f".//*[@id='{filter_id}']")
+    if not existing:
+        flt = etree.SubElement(defs, f"{{{svg_ns}}}filter", id=filter_id)
+        if inv_alpha > 0.0:
+            # Inverse black & white: desaturate to grayscale, then invert luminance
+            etree.SubElement(flt, f"{{{svg_ns}}}feColorMatrix", type="saturate", values="0")
+            comp = etree.SubElement(flt, f"{{{svg_ns}}}feComponentTransfer")
+            table_vals = f"{inv_alpha:.4g} {1.0 - inv_alpha:.4g}"
+            for channel in ("feFuncR", "feFuncG", "feFuncB"):
+                etree.SubElement(comp, f"{{{svg_ns}}}{channel}", type="table", tableValues=table_vals)
+        else:
+            etree.SubElement(flt, f"{{{svg_ns}}}feColorMatrix", type="saturate", values=f"{1.0 - gs_alpha:.4g}")
+
+    el.set("filter", f"url(#{filter_id})")
+
+
 def _extract_from_dependency(depends_on: str, field_values: Dict[str, Any]) -> str:
     """
     Mirror frontend dependency extraction logic.
@@ -473,8 +521,8 @@ def update_svg_from_field_updates(
             
             is_image_tag = tag_name in {"image", "use"}
             is_image_field = field_type in {"upload", "file", "fixed", "sign", "qrcode", "barcode"}
-            # Support .depends both as a type and as an extension in the ID for backward compatibility
-            is_depends_field = field_type == "depends" or ".depends" in field_id
+            # Support .depends both via dependsOn metadata and as a type/suffix in the ID
+            is_depends_field = field_type == "depends" or ".depends" in field_id or bool(field.get("dependsOn"))
             
             # Final sanity check: if the value is definitely an image data URL, we should allow updating image tags
             is_image_value = isinstance(value, str) and (
@@ -531,6 +579,9 @@ def update_svg_from_field_updates(
                         el.set("preserveAspectRatio", "xMidYMid meet")
                     else:
                         el.set("preserveAspectRatio", "none")
+
+                if is_depends_field or field_type == "fixed":
+                    _apply_svg_image_filter(root, el, field)
             
             # 2. VISIBILITY SPECIAL CASES (Can apply to any tag)
             elif field_type == "hide" or field_type == "status":

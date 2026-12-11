@@ -42,11 +42,12 @@ FLAG_EXTENSIONS = [
     "editable",       # Editable after purchase
     "tracking_id",    # Mark as tracking ID field
     "grayscale",      # Full grayscale (100%)
+    "invert",         # Full inverse black & white (100%)
 ]
 
 # Modifier prefixes (matched by startswith)
 VALID_MODIFIER_PREFIXES = [
-    "mask_", "max_", "depends_", "select_", "link_", "date_", "gen_", "qrcode_", "barcode_", "grayscale_", "showIf_", "mode_",
+    "mask_", "max_", "depends_", "select_", "link_", "date_", "gen_", "qrcode_", "barcode_", "grayscale_", "invert_", "showIf_", "mode_",
 ]
 
 # ============================================================================
@@ -57,25 +58,26 @@ VALID_MODIFIER_PREFIXES = [
 # IMPORTANT: "depends" sets lastPartBase to "depends".
 # After depends, only track_ is allowed (grayscale is inherited from source — track_ checked separately).
 ALLOWED_AFTER = {
-    "mask": ["upload", "file", "fixed", "editable", "grayscale"],
+    "mask": ["upload", "file", "fixed", "editable", "grayscale", "invert"],
     "max":          ["text", "textarea", "gen", "number", "range", "min", "hide", "hide_checked", "hide_unchecked"],
     "min":          ["text", "textarea", "gen", "number", "range", "max", "hide", "hide_checked", "hide_unchecked"],
     "editable":     ["text", "textarea", "gen", "email", "number", "date", "checkbox",
                      "upload", "tel", "password", "range", "color", "file", "status", "sign", "qrcode",
                      "mask", "select", "depends", "hide", "hide_checked", "hide_unchecked", "qrcode", "barcode",
-                     "grayscale"],
+                     "grayscale", "invert"],
     "tracking_id":  ["gen", "max", "min", "text", "number", "hide", "hide_checked", "hide_unchecked"],
     "link":         ["tracking_id"],
     "date_format":  ["date", "hide", "hide_checked", "hide_unchecked"],
     "gen_rule":     ["gen", "hide", "hide_checked", "hide_unchecked"],
     "mode":         ["gen", "qrcode", "barcode", "hide", "hide_checked", "hide_unchecked"],
-    "grayscale":    ["mask", "upload", "file", "fixed", "depends", "editable", "hide", "hide_checked", "hide_unchecked"],
+    "grayscale":    ["mask", "upload", "file", "fixed", "depends", "editable", "invert", "hide", "hide_checked", "hide_unchecked"],
+    "invert":       ["mask", "upload", "file", "fixed", "depends", "editable", "grayscale", "hide", "hide_checked", "hide_unchecked"],
     "select":       ["editable"],  # track_ is checked separately
     "showIf":       ["text", "textarea", "gen", "email", "number", "date", "checkbox",
                      "upload", "tel", "password", "range", "color", "file", "status", "sign", "qrcode", "barcode",
                      "hide", "hide_checked", "hide_unchecked",
                      "editable", "max", "min", "tracking_id", "date_format", "gen_rule", "select",
-                     "grayscale"],
+                     "grayscale", "invert"],
 }
 
 # ============================================================================
@@ -210,16 +212,53 @@ def validate_svg_id(element_id: str) -> tuple[bool, Optional[str]]:
                 is_whitelisted = True
 
             if is_whitelisted:
+                lookup_key = part if is_flag_extension else part_base
+
+                # Validate intensity value (0-100) for .grayscale_N / .invert_N
+                if part_base in ("grayscale", "invert") and part.startswith(f"{part_base}_"):
+                    suffix = part[len(part_base) + 1:]
+                    if suffix:
+                        if not suffix.isdigit():
+                            return (
+                                False,
+                                f"❌ '.{part}' intensity must be a whole number from 0 to 100 (e.g., .{part_base}_80).",
+                            )
+                        intensity_val = int(suffix)
+                        if intensity_val < 0 or intensity_val > 100:
+                            return (
+                                False,
+                                f"❌ '.{part}' intensity must be between 0 and 100 (e.g., .{part_base}_80).",
+                            )
+
+                # Modifiers like grayscale, invert, mask must not appear at position 1 without a field type
+                if not last_part_base and lookup_key in ("grayscale", "invert", "mask"):
+                    return (
+                        False,
+                        f"❌ Extension '.{part}' must come after a field type (e.g. '.upload', '.file' or '.fixed').",
+                    )
+
+                # Image filters only work on upload, file, fixed, or depends_ fields
+                if part_base in ("grayscale", "invert"):
+                    primary = parts[1] if len(parts) > 1 else ""
+                    primary_base = primary.split("_")[0]
+                    if primary_base not in ("upload", "file", "fixed") and not primary.startswith("depends_"):
+                        return (
+                            False,
+                            f"❌ '.{part}' can only be used on image or dependency fields (.upload, .file, .fixed, .depends_).",
+                        )
+
                 # Check allowedAfter grammar
                 if last_part_base:
-                    lookup_key = part if is_flag_extension else part_base
                     if lookup_key in ALLOWED_AFTER:
                         if last_part_base not in ALLOWED_AFTER[lookup_key]:
                             return (False,
                                     f"❌ Extension '.{part}' is not allowed after '.{last_part_base}'.")
 
-                # Check duplicates
-                if is_flag_extension:
+                # Check duplicates (grayscale/invert flag & _N share a family)
+                if part_base in ("grayscale", "invert"):
+                    if any(p == part_base or p.startswith(f"{part_base}_") for p in parts[1:i]):
+                        return False, f"❌ Duplicate extension '.{part_base}' not allowed."
+                elif is_flag_extension:
                     if any(p == part for p in parts[1:i]):
                         return False, f"❌ Duplicate extension '.{part}' not allowed."
                 else:
