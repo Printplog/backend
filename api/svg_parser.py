@@ -86,11 +86,14 @@ def _fix_id_value(element_id: str) -> str | None:
         depends_val = raw_depends
 
     grayscale_val = next((e for e in extensions if e == 'grayscale' or e.startswith('grayscale_')), None)
+    invert_val = next((e for e in extensions if e == 'invert' or e.startswith('invert_')), None)
     track_val = next((e for e in extensions if e.startswith('track_')), None)
 
     final_extensions = [depends_val]
     if grayscale_val:
         final_extensions.append(grayscale_val)
+    if invert_val:
+        final_extensions.append(invert_val)
     if track_val:
         final_extensions.append(track_val)
 
@@ -361,6 +364,8 @@ def parse_field_extensions(parts: List[str]) -> Dict[str, Any]:
         "is_tracking_id": False,
         "requires_grayscale": False,
         "grayscale_intensity": None,
+        "requires_invert": False,
+        "invert_intensity": None,
         "show_if": None,  # {"fieldId": str, "value": str} — conditional form field visibility
     }
     
@@ -460,6 +465,24 @@ def parse_field_extensions(parts: List[str]) -> Dict[str, Any]:
                 )
                 result["grayscale_intensity"] = "100"
 
+        elif part == "invert":
+            result["requires_invert"] = True
+            result["invert_intensity"] = "100"
+
+        elif part.startswith("invert_"):
+            result["requires_invert"] = True
+            intensity_raw = get_extension_value(part, "invert_")
+            try:
+                intensity_value = int(float(intensity_raw))
+                result["invert_intensity"] = str(max(0, min(100, intensity_value)))
+            except ValueError:
+                logger.warning(
+                    "Invalid invert intensity '%s' on element '%s'; defaulting to 100",
+                    intensity_raw,
+                    parts[0],
+                )
+                result["invert_intensity"] = "100"
+
         # Handle field type extensions
         elif part.startswith("hide") or part in FIELD_TYPES:
             new_type = "hide" if part.startswith("hide") else part
@@ -474,6 +497,8 @@ def parse_field_extensions(parts: List[str]) -> Dict[str, Any]:
     
     if result["requires_grayscale"] and result["grayscale_intensity"] is None:
         result["grayscale_intensity"] = "100"
+    if result["requires_invert"] and result["invert_intensity"] is None:
+        result["invert_intensity"] = "100"
 
     return result
 
@@ -547,6 +572,10 @@ def create_regular_field(base_id: str, element_id: str, extensions: Dict[str, An
     if extensions.get("requires_grayscale"):
         field["requiresGrayscale"] = True
         field["grayscaleIntensity"] = extensions.get("grayscale_intensity", 100)
+
+    if extensions.get("requires_invert"):
+        field["requiresInvert"] = True
+        field["invertIntensity"] = extensions.get("invert_intensity", 100)
 
     if extensions.get("show_if"):
         field["showIf"] = extensions["show_if"]
@@ -709,6 +738,12 @@ def process_element_to_field(element: Element, fields_list: List[Dict[str, Any]]
     if extensions.get("requires_grayscale") and extensions["field_type"] not in {"upload", "file", "fixed"} and not has_depends:
         logger.warning(
             "Grayscale extension on non-upload field '%s' (element ID: %s)",
+            base_id,
+            original_element_id,
+        )
+    if extensions.get("requires_invert") and extensions["field_type"] not in {"upload", "file", "fixed"} and not has_depends:
+        logger.warning(
+            "Invert extension on non-upload field '%s' (element ID: %s)",
             base_id,
             original_element_id,
         )

@@ -182,11 +182,51 @@ def _validate_image(value, field_id: str) -> str:
     return value
 
 
+def _apply_image_filters(data_url: str, field: dict) -> str:
+    """Apply grayscale / inverse B&W pixel filters to uploaded raster assets."""
+    if not data_url:
+        return data_url
+    requires_gs = bool(field.get("requiresGrayscale"))
+    requires_inv = bool(field.get("requiresInvert"))
+    if not requires_gs and not requires_inv:
+        return data_url
+
+    gs_alpha = max(0.0, min(1.0, float(field.get("grayscaleIntensity", 100)) / 100.0)) if requires_gs else 0.0
+    inv_alpha = max(0.0, min(1.0, float(field.get("invertIntensity", 100)) / 100.0)) if requires_inv else 0.0
+    if gs_alpha == 0.0 and inv_alpha == 0.0:
+        return data_url
+
+    match = _IMAGE_DATA_URL.match(data_url)
+    if not match:
+        return data_url
+    raw = base64.b64decode(match.group(2))
+    img = Image.open(BytesIO(raw)).convert("RGBA")
+    r, g, b, a = img.split()
+    luma = Image.merge("RGB", (r, g, b)).convert("L")
+
+    if inv_alpha > 0.0:
+        from PIL import ImageOps
+        inv_luma = ImageOps.invert(luma)
+        target_luma = Image.blend(luma, inv_luma, inv_alpha) if inv_alpha < 1.0 else inv_luma
+        out_rgb = Image.merge("RGB", (target_luma, target_luma, target_luma))
+    else:
+        gray_rgb = Image.merge("RGB", (luma, luma, luma))
+        out_rgb = Image.blend(Image.merge("RGB", (r, g, b)), gray_rgb, gs_alpha) if gs_alpha < 1.0 else gray_rgb
+
+    out = Image.merge("RGBA", (*out_rgb.split(), a))
+    buf = BytesIO()
+    out.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _validate_value(field: dict, value):
     field_id = field.get("id", "field")
     field_type = (field.get("type") or "text").lower()
     if field_type in ASSET_TYPES:
-        return "" if value is None or value == "" else _validate_image(value, field_id)
+        if value is None or value == "":
+            return ""
+        validated = _validate_image(value, field_id)
+        return _apply_image_filters(validated, field)
     if field_type in BOOLEAN_TYPES:
         if not isinstance(value, bool):
             raise ValidationError({"values": {field_id: "A boolean value is required."}})
